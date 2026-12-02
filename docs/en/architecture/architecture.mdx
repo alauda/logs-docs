@@ -74,7 +74,7 @@ The SRE owns the Kafka cluster, the SASL account, the three topics, and their AC
 
 `aggregate-vector` is a Vector Deployment that consumes from the three Kafka topics, applies Vector Remap Language (VRL) transforms to reshape records for the chosen backend, and writes into ClickHouse or OpenSearch. It replaces the per-pod Vector sidecar used in ACP 4.3 for ClickHouse and takes over the ingest role that Lanaya used to play for Elasticsearch.
 
-The VRL transforms and sink parameters are derived by `log-storage-operator` from the `PlatformLogForward` spec. Operators can tune batching, retry, and backpressure knobs through the PLF; see [How to Tune the aggregate-vector Sink](../how_to/aggvec-sink-tuning.mdx) for the tuning surface and [How to Override the aggregate-vector Configuration](../how_to/vector-cm-override.mdx) for the escape hatch when a needed field is not on the CR.
+The VRL transforms and sink parameters are derived by `log-storage-operator` from the `PlatformLogForward` spec. Operators can tune batching, retry, and backpressure knobs through the PLF; see [How to Tune PlatformLogForward](../how_to/plf-tuning.mdx) for the tuning surface and [How to Override the aggregate-vector Configuration](../how_to/vector-cm-override.mdx) for the escape hatch when a needed field is not on the CR.
 
 ### ClickHouse
 
