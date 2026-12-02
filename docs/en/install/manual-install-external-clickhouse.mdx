@@ -14,6 +14,19 @@ Pick this path when:
 
 If none of these apply, the scripted path is strictly simpler — the YAMLs below are the same ones the script renders.
 
+:::warning Prerequisite — install Log Essentials on the `global` cluster first
+
+Before you run this install, confirm that **Alauda Container Platform Log Essentials** (`log-api` ModuleInfo) is installed on the `global` cluster. It publishes the log / event / audit query APIs (CRDs under `logs.alauda.io` and the related `log.alauda.io` ones) used by both the console and the Log Collector install path below — the Log Collector `ModuleInfo` is rejected at admission on a `global` cluster that has not yet seen these CRDs.
+
+One-time, platform-wide. See [Install Log Essentials](./index.mdx#1-install-log-essentials) for the exact ModuleInfo manifest, verification command, and expected `STATUS=Running` row. Confirm with:
+
+```bash
+kubectl get moduleinfo -l cpaas.io/module-name=log-api
+```
+
+The `STATUS` column must be `Running` before you continue.
+:::
+
 ## 0. Before you start
 
 ### 0.1 Minimum customer-side ClickHouse configuration
