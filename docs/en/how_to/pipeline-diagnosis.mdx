@@ -1,0 +1,389 @@
+---
+weight: 88
+---
+
+# How to Diagnose the Logging Pipeline On Site
+
+When an SRE receives a report like "no logs in the console" or "my audit records are stuck" on a customer cluster, the fastest path to a verdict is to walk the pipeline in order, stopping at the first layer that is unhealthy. This page is the field guide for that walk: it enumerates the layers, gives discovery commands that work without knowing any environment-specific names, and lists the one-screen checks for each.
+
+This page complements two others:
+
+- [Troubleshooting the Logging Stack](./troubleshooting.mdx) collects **symptom-first** entries ("Kafka broker rejects log records over 1 MiB", "fresh install on OpenSearch fails at AggregateVectorReady"). Go there when you recognise the symptom.
+- [How to Tune PlatformLogForward](./plf-tuning.mdx) is the **knob reference**. Reach for it when you have identified the layer and the fix is a spec change (replicas, resources, sink batching, retention).
+
+Use this page when you do not yet know which layer is unhealthy.
+
+## Pipeline topology, in one diagram
+
+```text
+collector cluster                                 storage cluster
+┌─────────────┐    HTTPS POST   ┌───────┐   Kafka    ┌──────────────┐   HTTP   ┌────────────┐
+│ nevermore   │ ──────────────▶ │ razor │ ─────────▶ │ aggregate-   │ ───────▶ │ ClickHouse │
+│ (DaemonSet) │   razorEndpoint │  :8080│  :9092 SASL│ vector       │   :8123  │ or         │
+│             │                 │       │            │              │          │ OpenSearch │
+└─────────────┘                 └───────┘            └──────────────┘          └────────────┘
+                                                                                     ▲
+                                                                              SELECT │
+                                                                                     │
+                                                                              ┌──────┴─────┐
+                                                                              │ razor-api  │
+                                                                              │ (global)   │
+                                                                              └──────┬─────┘
+                                                                                     │ query
+                                                                                     ▼
+                                                                                 Console UI
+```
+
+A **collector cluster** runs only `nevermore` and the collect operator; it sends records to the `razorEndpoint` on the storage cluster named in its `ClusterLogCollect`. The **storage cluster** runs the whole data plane. The **global cluster** runs `razor-api`, which serves the query endpoints the console calls. On many installs the global cluster is itself the storage cluster.
+
+## 0. Discover the environment first
+
+None of the names below are guaranteed to look the same in two installs. Build a tiny per-cluster fact sheet before you dive in — the rest of this page refers back to these variables.
+
+```bash
+# Where am I? Which cluster is which role?
+kubectl config get-contexts
+
+# On each candidate storage cluster: is the PLF here?
+kubectl -n cpaas-system get platformlogforward platform-default \
+  -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,READY:.status.conditions[?(@.type=="Ready")].status,REASON:.status.conditions[?(@.type=="Ready")].reason,MSG:.status.conditions[?(@.type=="Ready")].message'
+
+# Core fact sheet for a storage cluster
+kubectl -n cpaas-system get platformlogforward platform-default -o jsonpath='
+  output.type:            {.spec.output.type}{"\n"}
+  externalStorage.type:   {.spec.externalStorage.type}{"\n"}
+  externalStorage.shards: {.spec.externalStorage.shards}{"\n"}
+  externalStorage.replicas:{.spec.externalStorage.replicas}{"\n"}
+  mqSecret:               {.spec.externalMessageQueue.secretRef.name}{"\n"}
+  storageSecret:          {.spec.externalStorage.secretRef.name}{"\n"}
+'
+
+# What does razor actually talk to? Pull Kafka + CH endpoint out of the Deployment args.
+kubectl -n cpaas-system get deploy -l app.kubernetes.io/name=razor \
+  -o jsonpath='{range .items[0].spec.template.spec.containers[0].args[*]}  {@}{"\n"}{end}'
+```
+
+The razor args are the authoritative wiring: they name the Kafka bootstrap Service, the SASL mechanism, the three topic names, the ClickHouse endpoint Service, database, cluster, and shards / replicas. Everything on this page refers to those values; do not guess them from a previous site.
+
+On a collector cluster, the equivalent fact is the `ClusterLogCollect`:
+
+```bash
+kubectl -n cpaas-system get clc nevermore \
+  -o jsonpath='{"storage="}{.spec.targetStorage.cluster}{"  endpoint="}{.spec.targetStorage.razorEndpoint}{"  type="}{.spec.targetStorage.type}{"\n"}'
+kubectl -n cpaas-system get clc nevermore -o jsonpath='{.spec.dataSource}' | jq .
+```
+
+`storage` names the cluster whose `razorEndpoint` receives the push — the rest of this guide's "storage cluster" refers to that cluster.
+
+## 1. Whole-stack one-screen check
+
+Before walking layers, the two commands below answer "is anything obviously wrong?" in a few seconds.
+
+```bash
+# Storage cluster — every pipeline workload in one view
+kubectl -n cpaas-system get pods -l 'app.kubernetes.io/name in (nevermore,razor,aggregate-vector,log-storage-operator,log-collect-operator)'
+
+# PLF readiness and every condition in one view
+kubectl -n cpaas-system get platformlogforward platform-default \
+  -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
+```
+
+The PLF conditions are the single most useful line in this guide: when something is wrong, the reason here almost always names the layer (`KafkaTopicsNotReady`, `RazorPodsNotReady`, `AggregateVectorPodsNotReady`, `ExternalStorageSecretMissing`, `SchemaMigrationsFailed`, ...). If PLF is not `Ready=True`, jump directly to that layer below.
+
+## 2. Layer-by-layer diagnosis
+
+Each section follows the same shape: **what it does → how to find the pods → what to look at → common failures**.
+
+### 2.1 Collector — `nevermore`
+
+**What it does.** DaemonSet on every node of the collector cluster. Tails pod logs, host logs, audit log, and K8s events, applies `ClusterLogCollect.spec.dataSource.*` gating, and pushes to the `razorEndpoint` named in the CLC. On the storage cluster itself nevermore also runs and pushes to the local `razor`.
+
+**Find it.**
+
+```bash
+kubectl -n cpaas-system get ds -l app.kubernetes.io/name=nevermore
+kubectl -n cpaas-system get pods -l app.kubernetes.io/name=nevermore -o wide
+kubectl -n cpaas-system get clc nevermore -o yaml | yq .spec
+```
+
+**What to look at.**
+
+```bash
+# A single node, last 100 lines of the vector container inside nevermore
+POD=$(kubectl -n cpaas-system get pod -l app.kubernetes.io/name=nevermore -o name | head -1)
+kubectl -n cpaas-system logs $POD -c vector --tail=100 | \
+  grep -iE 'error|warn|buffer|razor|target|VRL'
+```
+
+**Common failures.**
+
+- `dataSource` toggles off for the log type the user expects → see [troubleshooting.mdx § "PLF is `Ready` but nothing writes to storage"](./troubleshooting.mdx).
+- `razorEndpoint` unreachable (DNS / firewall / TLS CA mismatch) → nevermore log has HTTP errors to that URL.
+- Disk buffer refuses to load (`buffer size exceeds mount capacity`) → log-v4.4.1 lowered the default razor sink disk buffer cap from 20 GiB to 15 GiB to fit the standard `/cpaas` mount; on an older build either lower the cap on the collector side, or make sure the mount has enough room.
+
+### 2.2 Ingest — `razor`
+
+**What it does.** HTTP callback on `:8080` on the storage cluster. Receives the three payload families (log / event / audit) from every collector, writes them as Kafka records into the three topics. There is also `razor-api` (service_name=`razor-api`) on the **global** cluster that serves the query endpoints the console calls; `razor-api` is not in the write path.
+
+**Find it.**
+
+```bash
+# Ingest razor (storage cluster)
+kubectl -n cpaas-system get deploy -l app.kubernetes.io/name=razor
+kubectl -n cpaas-system get svc razor
+
+# Query razor-api (global cluster)
+kubectl -n cpaas-system get deploy -l service_name=razor-api
+kubectl -n cpaas-system get svc razor-api
+```
+
+**What to look at.**
+
+```bash
+# Storage cluster
+kubectl -n cpaas-system logs -l app.kubernetes.io/name=razor --tail=100 | \
+  grep -iE 'error|kafka|401|timeout|refused'
+
+# Global cluster — query plane
+kubectl -n cpaas-system logs -l service_name=razor-api --tail=100 | \
+  grep -iE 'error|clickhouse|timeout|refused'
+```
+
+**Common failures.**
+
+- `kafka: SASL authentication failed` → the `platform-default-mq-conn` Secret password drifted from the `KafkaUser` Secret. Re-sync per install doc §2.3.
+- `kafka: topic not found` → one of `ALAUDA_LOG_TOPIC` / `ALAUDA_EVENT_TOPIC` / `ALAUDA_AUDIT_TOPIC` is missing or not Ready; see §2.3.
+- razor-api `401` on collector-cluster queries → token-sync issue, see [troubleshooting.mdx § "Cross-cluster log query returns 401"](./troubleshooting.mdx).
+- razor-api `connection refused` to ClickHouse → go to §2.5.
+
+### 2.3 Buffer — Kafka
+
+**What it does.** Durable buffer between razor (producer) and aggregate-vector (consumer). Deployed by the Alauda Kafka Operator as `RdsKafka` + `RdsKafkaUser` + `RdsTopic`. Runs in KRaft mode (no ZooKeeper).
+
+**Find it.**
+
+```bash
+kubectl -n cpaas-system get rdskafka
+kubectl -n cpaas-system get rdskafkauser
+kubectl -n cpaas-system get rdstopic
+# Pods — Strimzi labels these with app.kubernetes.io/name=kafka
+kubectl -n cpaas-system get pods -l app.kubernetes.io/name=kafka
+# Bootstrap Service that razor and aggregate-vector connect to
+kubectl -n cpaas-system get svc -l strimzi.io/component-type=kafka-bootstrap
+```
+
+**What to look at.**
+
+```bash
+# All three topics must be Ready
+kubectl -n cpaas-system get rdstopic -o custom-columns='NAME:.metadata.name,TOPIC:.spec.topicName,PARTITIONS:.spec.partitions,STATUS:.status.conditions[?(@.type=="Ready")].status'
+
+# Broker log — authentication failures, under-replicated partitions
+BROKER=$(kubectl -n cpaas-system get pod -l app.kubernetes.io/name=kafka,app.kubernetes.io/instance=$(kubectl -n cpaas-system get rdskafka -o jsonpath='{.items[0].metadata.name}') -o name | head -1)
+kubectl -n cpaas-system logs $BROKER -c kafka --tail=200 | \
+  grep -iE 'error|SASL|refused|under.replicated'
+
+# Consumer group lag via the kafka-exporter metrics endpoint
+EXPORTER_POD=$(kubectl -n cpaas-system get pod -l strimzi.io/component-type=kafka-exporter -o name | head -1)
+kubectl -n cpaas-system exec $EXPORTER_POD -- wget -qO- localhost:9404/metrics | \
+  grep '^kafka_consumergroup_lag{'
+```
+
+**Common failures.**
+
+- One or more `RdsTopic` not Ready → topic authorization in `RdsKafkaUser.spec.authorization.acls` is incomplete. See [install.mdx §2.1.1](../install/index.mdx) for the nine required ACLs.
+- Broker `UnacceptableCredential` on FIPS hosts → the SASL password is under 32 characters. Rotate per [troubleshooting.mdx § "Kafka broker will not start on Alauda OS / FIPS hosts"](./troubleshooting.mdx).
+- Broker `MESSAGE_TOO_LARGE` → `message.max.bytes` (and `max.message.bytes` on the topic) under 10 MiB. Set per install doc §2.1.1.
+- Consumer group lag climbs continuously → aggregate-vector or the storage backend cannot keep up; jump to §2.4 or §2.5.
+
+### 2.4 Consumer and writer — `aggregate-vector`
+
+**What it does.** Deployment on the storage cluster. Consumes the three Kafka topics, applies VRL remap rules, and writes to ClickHouse or OpenSearch via the HTTP API.
+
+**Find it.**
+
+```bash
+kubectl -n cpaas-system get deploy -l app.kubernetes.io/name=aggregate-vector
+kubectl -n cpaas-system get pods -l app.kubernetes.io/name=aggregate-vector -o wide
+# Rendered Vector config that the operator produced from the PLF
+kubectl -n cpaas-system get cm aggregate-vector-config -o jsonpath='{.data.vector\.toml}' | head -120
+```
+
+**What to look at.**
+
+```bash
+kubectl -n cpaas-system logs -l app.kubernetes.io/name=aggregate-vector --tail=200 | \
+  grep -iE 'error|TooManyParts|413|429|DECIMAL_OVERFLOW|rejected|timeout'
+```
+
+**Common failures.**
+
+- ClickHouse `Code: 252. TooManyParts` → flush is too small for the shard's merge budget. See [plf-tuning.mdx §4 ClickHouse sink knobs](./plf-tuning.mdx) — raise `batchMaxEvents`, or cap `requestConcurrency` to a fixed value.
+- ClickHouse `413 Payload Too Large` → `batchMaxBytes` exceeds `http_max_request_size` on the server; lower it or raise the server limit.
+- ClickHouse `Code: 407. DECIMAL_OVERFLOW` or similar numeric-range errors → the CH server is from a different release than the one the writer was validated against (observed on `eco-oss/clickhouse-group` v26.x against the ACP 4.4 aggregate-vector). The data path is **not** broken for normal records, but some downstream components may be — see §3 "Known broken: alert history on CH v26.x".
+- OpenSearch `429 rejected_execution_exception` → bulk breaker tripped; lower `batchMaxBytes` or wait for GC pauses to pass.
+- Pod `OOMKilled` → `spec.aggregateVector.resources.limits.memory` too low, or `bufferMaxEvents` too high; see [plf-tuning.mdx §1](./plf-tuning.mdx).
+
+### 2.5 Storage — ClickHouse
+
+**What it does.** Stores every log, event, and audit record. ReplicatedMergeTree tables under the database named in the PLF (default `observability`), coordinated by a standalone ClickHouse Keeper quorum.
+
+**Find it.**
+
+```bash
+# ClickHouseInstallation
+kubectl -n cpaas-system get chi
+# Server pods (chop labels them)
+kubectl -n cpaas-system get pods -l clickhouse.altinity.com/app=chop -o wide
+# Entry-point Service (the one razor and aggregate-vector connect to)
+kubectl -n cpaas-system get svc -l clickhouse.altinity.com/Service=chi
+# Keeper StatefulSet — look for a StatefulSet whose pod uses clickhouse-server with Keeper config
+kubectl -n cpaas-system get sts | grep -i keeper
+```
+
+**What to look at.**
+
+```bash
+CH=$(kubectl -n cpaas-system get pod -l clickhouse.altinity.com/app=chop -o name | head -1)
+
+# Server version — matters for compat (see §3)
+kubectl -n cpaas-system exec $CH -c clickhouse -- clickhouse-client --query "SELECT version()"
+
+# Table freshness across the pipeline — if any table's max(timestamp) is older than a few minutes,
+# the pipeline into that table has stalled.
+kubectl -n cpaas-system exec $CH -c clickhouse -- clickhouse-client --query "
+SELECT table, count(), max(timestamp) FROM (
+  SELECT 'audit'        AS table, timestamp FROM observability.audit         WHERE timestamp > now() - INTERVAL 1 HOUR
+  UNION ALL SELECT 'event',       timestamp FROM observability.event         WHERE timestamp > now() - INTERVAL 1 HOUR
+  UNION ALL SELECT 'log_system',  timestamp FROM observability.log_system    WHERE timestamp > now() - INTERVAL 1 HOUR
+  UNION ALL SELECT 'log_workload',timestamp FROM observability.log_workload  WHERE timestamp > now() - INTERVAL 1 HOUR
+  UNION ALL SELECT 'log_kubernetes',  timestamp FROM observability.log_kubernetes  WHERE timestamp > now() - INTERVAL 1 HOUR
+  UNION ALL SELECT 'log_platform',    timestamp FROM observability.log_platform    WHERE timestamp > now() - INTERVAL 1 HOUR
+) GROUP BY table ORDER BY table FORMAT PrettyCompact"
+
+# Server error log — merge failures, disk problems, authentication, Keeper disconnect
+kubectl -n cpaas-system exec $CH -c clickhouse -- clickhouse-client --query "
+SELECT event_time, level, substring(message, 1, 200) AS msg
+FROM system.text_log
+WHERE level IN ('Error','Fatal') AND event_time > now() - INTERVAL 30 MINUTE
+ORDER BY event_time DESC LIMIT 20 FORMAT PrettyCompact"
+
+# Keeper reachability — if this returns an empty row, DDL is blocked
+kubectl -n cpaas-system exec $CH -c clickhouse -- clickhouse-client --query "
+SELECT host, port, connected_time FROM system.zookeeper_connection FORMAT PrettyCompact"
+```
+
+**Common failures.**
+
+- One or more tables show a `max(timestamp)` older than minutes while others are fresh → aggregate-vector sink for that specific topic is failing, back to §2.4.
+- `system.zookeeper_connection` empty, or CH logs `ZooKeeper session expired` → Keeper quorum lost. The `ReplicatedMergeTree` DDL (CREATE TABLE, ALTER TABLE MODIFY TTL) is blocked; existing inserts may continue but any schema change hangs. Restore a Keeper majority.
+- `Code: 253. REPLICA_ALREADY_EXISTS` in schema-migrations Job → a half-provisioned CHI; see [troubleshooting.mdx](./troubleshooting.mdx).
+- CH disk full → `system.disks` / PV capacity. Expanding storage is a documented procedure, see [How to Expand ClickHouse Storage](./clickhouse-expand-storage.mdx).
+
+### 2.6 Storage — OpenSearch (alternative to §2.5)
+
+Use this section instead of §2.5 when `spec.externalStorage.type` is `opensearch`.
+
+**Find it.**
+
+```bash
+kubectl -n cpaas-system get opensearchcluster
+kubectl -n cpaas-system get pods -l opster.io/opensearch-cluster
+```
+
+**What to look at.**
+
+```bash
+# From any pod with cluster-manager credentials:
+OS_POD=$(kubectl -n cpaas-system get pod -l opster.io/opensearch-cluster -o name | head -1)
+kubectl -n cpaas-system exec $OS_POD -- curl -sk -u "$OS_USER:$OS_PASS" https://localhost:9200/_cat/indices?v | head
+kubectl -n cpaas-system exec $OS_POD -- curl -sk -u "$OS_USER:$OS_PASS" https://localhost:9200/_cluster/health?pretty
+```
+
+Known limitations of this backend are summarised in [architecture/component_suggestion.mdx § Known OpenSearch backend limitations](../architecture/component_suggestion.mdx#known-opensearch-backend-limitations); do not spend time reconfiguring a limitation that is intentional.
+
+### 2.7 Query — `razor-api` (global cluster)
+
+**What it does.** HTTP API (`:443`) on the global cluster that serves `/platform/logging.alauda.io/v2/...` endpoints the console hits. For each cluster, `razor-api` proxies to the `razor` of the storage cluster declared on the collector's `ClusterLogCollect.spec.targetStorage.cluster`.
+
+**Find it.**
+
+```bash
+kubectl -n cpaas-system get deploy -l service_name=razor-api
+kubectl -n cpaas-system get svc razor-api
+```
+
+**What to look at.**
+
+```bash
+kubectl -n cpaas-system logs -l service_name=razor-api --tail=200 | \
+  grep -iE 'error|clickhouse|401|500|timeout'
+```
+
+**Common failures.**
+
+- Console gets `401` when picking a workload cluster → the SA token razor-api uses is out of date or not synced from the collector cluster. See [troubleshooting.mdx § "Cross-cluster log query returns 401"](./troubleshooting.mdx).
+- Console gets `500` on log context (`/logs/context`) or `logId` is empty on `/logs/search` → an aggregate-vector / log-storage-operator bug in earlier 4.4 builds; fixed in log-v4.4.1 (AIT-77743 / AIT-77770). If the cluster is on an older 4.4 build, upgrade log-storage-operator.
+- Console gets `logs/aggregation` 500 with `WITH FILL STEP value cannot be zero` → a razor-side SQL issue against specific CH versions; the data in `/logs/search` is fine, but aggregation (the time-bucket histogram the UI draws) fails. Capture the CH `version()`, the PLF `aggregateVector.sinks.clickhouse` settings, and open a bug; there is no in-field workaround yet.
+
+## 3. Known broken: alert history on CH v26.x
+
+The platform's monitoring component `courier` (L4, owned by the monitoring team) writes every alert firing / resolving as an `event_all` row directly into ClickHouse. On ACP 4.4 + ClickHouse `eco-oss/clickhouse-group/clickhouse-server:v26.8.x` the insert fails with:
+
+```
+Code: 407. DB::Exception: Numeric value is out of range for DateTime64:
+While executing WaitForAsyncInsert. (DECIMAL_OVERFLOW)
+```
+
+This is a `DateTime64` encoding mismatch in courier's Go ClickHouse driver against the newer server; the rest of the pipeline is **not** affected. Check with:
+
+```bash
+# courier-api log over the last 500 lines
+kubectl -n cpaas-system logs -l app.kubernetes.io/name=courier-api --tail=500 | grep -c DECIMAL_OVERFLOW
+
+# How many alert records actually made it into CH
+kubectl -n cpaas-system exec $CH -c clickhouse -- clickhouse-client --query \
+  "SELECT event_source, count() FROM observability.event GROUP BY event_source ORDER BY 2 DESC"
+```
+
+A non-zero overflow count on both courier-api pods and `event_source='Courier'` missing from the `event` table together confirm the issue. There is no SRE-side fix on an existing deployment; the monitoring team's courier release is what resolves it. Record the symptom in the incident so it is not re-diagnosed in the field.
+
+## 4. Symptom → first thing to check
+
+For the common reports, the fastest route to the right layer:
+
+| Symptom | First command |
+|---|---|
+| "Logs page shows nothing" | PLF `Ready` conditions (§0); then CH table freshness (§2.5) |
+| "Logs page shows yesterday's data but nothing recent" | Kafka consumer lag (§2.3); then aggregate-vector log (§2.4) |
+| "Specific log type missing" (e.g. workload OK but kubernetes empty) | `kubectl get clc nevermore -o jsonpath='{.spec.dataSource}'` (§2.1) |
+| "Query API returns 401 for workload cluster but global works" | razor-api log (§2.7); see troubleshooting.mdx |
+| "Log context modal errors / `/logs/context` 500" | razor-api log (§2.7); confirm `/logs/search` returns non-empty `logId` |
+| "Alert history empty" | §3 |
+| "Collector pod CrashLoopBackOff" | nevermore log (§2.1); common cause is a disk-buffer mount capacity mismatch |
+| "Aggregate-vector OOMKilled" | §2.4; see plf-tuning.mdx §1 |
+
+## 5. Reference — important CRs / Secrets / ConfigMaps / Services
+
+| Kind | Name | Scope | What it holds |
+|---|---|---|---|
+| `PlatformLogForward` | `platform-default` | storage cluster | The entire storage-side spec. Singleton. |
+| `ClusterLogCollect` | `nevermore` | each collector cluster | dataSource, targetStorage.cluster, razorEndpoint. Singleton. |
+| `RdsKafka` | per install | storage cluster | Kafka cluster definition. |
+| `RdsTopic` | three | storage cluster | `ALAUDA_LOG_TOPIC`, `ALAUDA_EVENT_TOPIC`, `ALAUDA_AUDIT_TOPIC`. All must be `Ready`. |
+| `RdsKafkaUser` | one | storage cluster | SASL account and ACLs. |
+| `ClickHouseInstallation` | per install | storage cluster | CH cluster definition. `.spec.configuration.clusters[0].name` must match razor's `--clickhouse-cluster` arg. |
+| `Secret` | `platform-default-mq-conn` | storage cluster | Kafka endpoint + SASL credentials for the data plane. |
+| `Secret` | `platform-default-ch-conn` (or `platform-default-os-conn`) | storage cluster | CH / OS endpoint + credentials for the data plane. |
+| `ConfigMap` | `aggregate-vector-config` | storage cluster | Operator-rendered Vector config. Grep when a knob you set does not take effect. |
+| `Service` | `razor` | storage cluster | Ingest callback (`:8080`). |
+| `Service` | `razor-api` | global cluster | Query API (`:443`). |
+| `Service` | `<chi-name>-*` and `chendpoint-<chi-name>` | storage cluster | CH entrypoint; discover via the CHI name from `kubectl get chi`. |
+
+## Related topics
+
+- [Troubleshooting the Logging Stack](./troubleshooting.mdx) — symptom-first knowledge base.
+- [How to Tune PlatformLogForward](./plf-tuning.mdx) — the knob reference once you know what to change.
+- [Installation](../install/index.mdx) — reference for Secret / CR shapes.
+- [Log Component Capacity Planning](../architecture/capacity_planning.mdx) — per-profile sizing numbers.
+- [How to Override the aggregate-vector Configuration](./vector-cm-override.mdx) — the escape hatch when the CRD does not expose a field.
