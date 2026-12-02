@@ -30,6 +30,19 @@ Pick this path when:
 Every component runs as a single replica. Any pod restart — image pull, OOMKill, node drain — stops the log pipeline until that pod is back. PVCs are all pinned to the single worker via WaitForFirstConsumer, so a worker-level failure is unrecoverable. Use the [standard 3-replica install](./fast-install.mdx) when the environment grows beyond one worker.
 :::
 
+:::warning Prerequisite — install Log Essentials on the `global` cluster first
+
+Before you run this install, confirm that **Alauda Container Platform Log Essentials** (`log-api` ModuleInfo) is installed on the `global` cluster. It publishes the log / event / audit query APIs (CRDs under `logs.alauda.io` and the related `log.alauda.io` ones) used by both the console and the Log Collector install path below — the Log Collector `ModuleInfo` is rejected at admission on a `global` cluster that has not yet seen these CRDs.
+
+One-time, platform-wide. See [Install Log Essentials](./index.mdx#1-install-log-essentials) for the exact ModuleInfo manifest, verification command, and expected `STATUS=Running` row. Confirm with:
+
+```bash
+kubectl get moduleinfo -l cpaas.io/module-name=log-api
+```
+
+The `STATUS` column must be `Running` before you continue.
+:::
+
 ## 1. Prerequisites
 
 ### 1.1 Dynamic StorageClass
