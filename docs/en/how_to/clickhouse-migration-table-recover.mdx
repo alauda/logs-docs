@@ -1,0 +1,291 @@
+---
+weight: 70
+---
+
+# How to Recover a Split-Brain `migration_versions_new` on External Multi-Node ClickHouse
+
+This page covers a specific failure mode that appears **only** on external-ClickHouse deployments where the customer's ClickHouse cluster is reached through a round-robin HTTP load balancer (one DNS, many backend nodes). `razor` on every pod startup loops through its configured ClickHouse services (default `shards × replicas` iterations) and bookkeeps the applied migrations in a per-node `migration_versions_new` table. Behind a round-robin LB without session affinity, each iteration lands on a random backend node, each node has its own local copy of that table, and the version / `dirty` state fragments across the backends.
+
+The result is a `razor` pod that cannot complete its startup self-check, even though the operator's `schema-migrations` Job finished successfully and the real log tables are perfectly healthy.
+
+This page is the SRE field procedure for cleaning that up without waiting for a release. **The log tables themselves (`audit`, `event`, `log_workload`, …) are not touched** — they are `ReplicatedMergeTree` + `ON CLUSTER`, created by the operator's `schema-migrations` Job, and remain consistent across every node. Only the razor-side bookkeeping table `migration_versions_new` needs to be re-seeded.
+
+:::info Scope
+This page is for the **symptom pattern below**. If you are debugging a generic "no data in console" / "PLF not Ready" issue, start from [How to Diagnose the Logging Pipeline On Site](./pipeline-diagnosis.mdx) first.
+:::
+
+## 1. Symptoms — when to use this page
+
+All three indicators must line up before running the recovery:
+
+1. **razor pod does not stabilise.** It either `CrashLoopBackOff`, or the readiness probe never passes. Log tail shows the migration init loop:
+
+   ```bash
+   kubectl -n cpaas-system logs -l app.kubernetes.io/name=razor --tail=200 | \
+     grep -iE 'migration|version|dirty|service|TABLE_ALREADY_EXISTS|UNKNOWN_TABLE|REPLICA_ALREADY_EXISTS'
+   ```
+
+   Typical messages:
+   - `Try to initialize with service ... http://...#s0_r0`
+   - `Failed to get version ... UNKNOWN_TABLE` or `Table observability.migration_versions_new doesn't exist`
+   - `Try to do recover from dirty` repeating across different services
+   - `TABLE_ALREADY_EXISTS: Table observability.migration_versions_new already exists` on some iterations and `UNKNOWN_TABLE` on others
+
+2. **The backend is an external multi-node ClickHouse behind one HTTP load balancer.** Confirm with the razor flags — all 6 services share the same `host:port`:
+
+   ```bash
+   kubectl -n cpaas-system get deploy razor \
+     -o jsonpath='{range .spec.template.spec.containers[0].args[*]}  {@}{"\n"}{end}' | \
+     grep -E 'clickhouse-service-format|clickhouse-shards|clickhouse-replicas|clickhouse-endpoint'
+   ```
+
+   Look for a `--clickhouse-service-format=<url>#s%d_r%d` where the URL is a single externally-routed hostname (e.g. the customer-owned CH LB DNS). `#s%d_r%d` is a URL fragment; it is dropped by `net/url` and the HTTP request only carries `host:port`. Every one of the N × M "services" resolves to the same TCP target.
+
+3. **`migration_versions_new` state diverges across backend nodes.** Connect to each CH node directly (not through the LB) and compare. The variables you need are discovered below; for now assume `$NODES` lists the direct per-node addresses:
+
+   ```bash
+   for N in "${NODES[@]}"; do
+     echo -n "$N : "
+     clickhouse-client -h "$N" --user "$CH_USER" --password "$CH_PW" --query \
+       "SELECT 'rows=' || toString(count()) || '  latest=(' || toString(any(version)) || ',' || toString(any(dirty)) || ')' FROM (SELECT version, dirty FROM observability.migration_versions_new ORDER BY sequence DESC LIMIT 1)"
+   done
+   ```
+
+   If different nodes report different `rows` counts, different `version`s, or mixed `dirty` flags, you are in this scenario. A healthy cluster should report the same `(version, dirty)` on every node.
+
+Not matching all three signals? Stop and look elsewhere. Especially: if `razor` is stable and your symptom is "no data in the log console", this is not the right page — go to [How to Diagnose the Logging Pipeline On Site](./pipeline-diagnosis.mdx).
+
+## 2. Background (one paragraph)
+
+The log table schema is created and tracked by the **operator's one-shot `schema-migrations` Job**, which uses `ON CLUSTER` DDL and a `ReplicatedMergeTree` bookkeeping table (`observability.schema_migrations`) — Keeper synchronises the state cluster-wide. In parallel, `razor` on every pod startup runs a legacy golang-migrate loop against its own bookkeeping table `observability.migration_versions_new`, which is a plain `MergeTree` (not Replicated) because razor's CH migrate driver is initialised without a `ClusterName`. On a dynamic-SC installation where razor can reach each CH pod directly, every iteration lands on a well-defined service and each node's local copy converges to the same state. On an external-CH installation behind a round-robin LB, every iteration lands on a random backend → state fragments → razor never gets past init.
+
+The fix is to seed `migration_versions_new` on **every** backend node with an identical "all migrations completed, not dirty" row, so that whichever backend node the LB routes razor to, the returned version matches the total migration count and razor's `cm.Up()` returns `ErrNoChange` immediately.
+
+## 3. Prerequisites
+
+Before you touch anything:
+
+1. **The operator's `schema-migrations` Job must have completed successfully** at least once, so that the log tables themselves are in place:
+
+   ```bash
+   kubectl -n cpaas-system get jobs -l app.kubernetes.io/name=schema-migrations \
+     -o custom-columns='NAME:.metadata.name,COMPLETIONS:.status.succeeded,CONDITIONS:.status.conditions[-1].type'
+   ```
+
+   If the Job is `Failed` or never ran to completion, stop and fix that first. The fix in this page assumes the real log tables already exist.
+
+2. **Direct per-node ClickHouse addresses.** Pull them. For an in-cluster CHI managed by `clickhouse-operator`:
+
+   ```bash
+   # Find the CHI name
+   kubectl -n cpaas-system get chi -o name
+
+   # Enumerate per-pod Services (each has a stable DNS of the form
+   # <svc>.cpaas-system.svc, one per shard+replica)
+   kubectl -n cpaas-system get svc -l clickhouse.altinity.com/Service=chi \
+     --no-headers -o custom-columns='NAME:.metadata.name,HOST:.spec.clusterIP'
+   ```
+
+   For a customer-owned external ClickHouse, ask the DBA for the list of per-broker addresses or direct IPs. The round-robin DNS you normally use is the problem; you need the per-node ones.
+
+3. **ClickHouse admin credentials** (the same ones used in `platform-default-ch-conn`). Pull them if you do not have them:
+
+   ```bash
+   SECRET=platform-default-ch-conn
+   CH_USER=$(kubectl -n cpaas-system get secret $SECRET -o jsonpath='{.data.username}' | base64 -d)
+   CH_PW=$(kubectl -n cpaas-system get secret $SECRET -o jsonpath='{.data.password}' | base64 -d)
+   ```
+
+4. **The number of migration files bundled with this release.** `razor` considers "all done" when `max(version) == <number of .up.sql files>`:
+
+   ```bash
+   kubectl -n cpaas-system exec deploy/razor -- ls /migrations 2>/dev/null | \
+     grep -E '^[0-9]+_.*\.up\.sql$' | wc -l
+   ```
+
+   Record the result as `N`. For ACP 4.4.x this is currently `12`, but confirm from the running pod — a future operator release may add migration files.
+
+## 4. Procedure
+
+The procedure is:
+
+1. Patch PLF to scale `razor` to 0 (prevents new races while you re-seed).
+2. On every direct per-node CH endpoint, reset the local `migration_versions_new` table to a known "all-done" state.
+3. Patch PLF to scale `razor` back to its original replica count.
+4. Verify.
+
+### 4.1 Save the current razor replica count
+
+```bash
+ORIG_REPLICAS=$(kubectl -n cpaas-system get platformlogforward platform-default \
+  -o jsonpath='{.spec.razor.replicas}')
+: "${ORIG_REPLICAS:=2}"   # PLF default when field is unset
+echo "ORIG_REPLICAS=$ORIG_REPLICAS"
+```
+
+### 4.2 Scale razor to 0 via PLF
+
+```bash
+kubectl -n cpaas-system patch platformlogforward platform-default --type merge \
+  -p '{"spec":{"razor":{"replicas":0}}}'
+
+# Wait until no razor pod is left
+kubectl -n cpaas-system wait --for=delete pod -l app.kubernetes.io/name=razor --timeout=120s
+```
+
+:::warning Do not `kubectl scale deploy/razor`
+`log-storage-operator` reconciles the razor `Deployment` from `PLF.spec.razor.replicas` on every loop (see `controllers/razor_resources.go` — `replicas := int32Or(owner.Spec.Razor.Replicas, 2)`). A direct `kubectl scale deploy razor --replicas=0` is reverted within seconds. Always drive the replicas through the PLF.
+
+Pausing the operator by scaling `log-storage-operator-controller-manager` to 0 would also work but is more invasive (other reconciles — `aggregate-vector`, connection-secret bridging, Keeper service bootstrap fix — also pause), so only use that as a last resort.
+:::
+
+### 4.3 Re-seed `migration_versions_new` on every backend node
+
+Fill in the variables from §3, then run:
+
+```bash
+# Fill from §3
+NODES=(
+  "ch-node-01.example.com:8123"
+  "ch-node-02.example.com:8123"
+  "ch-node-03.example.com:8123"
+  "ch-node-04.example.com:8123"
+  "ch-node-05.example.com:8123"
+  "ch-node-06.example.com:8123"
+)
+CH_USER=<from §3>
+CH_PW=<from §3>
+N=<from §3, number of .up.sql files, e.g. 12>
+
+for NODE in "${NODES[@]}"; do
+  echo "=== $NODE ==="
+  clickhouse-client -h "${NODE%:*}" --port "${NODE##*:}" \
+    --user "$CH_USER" --password "$CH_PW" --multiquery --query "
+    -- Create the local MergeTree bookkeeping table if it is missing. Column
+    -- shape matches the golang-migrate clickhouse driver (liticer/migrate
+    -- v4.18.2) that razor uses — 3 columns, ORDER BY sequence.
+    CREATE TABLE IF NOT EXISTS observability.migration_versions_new (
+        version    Int64,
+        dirty      UInt8,
+        sequence   UInt64
+    ) ENGINE = MergeTree ORDER BY sequence;
+
+    -- Clear whatever partial state the previous razor attempts left behind.
+    TRUNCATE TABLE observability.migration_versions_new;
+
+    -- Seed 'every migration completed, no dirty state'.
+    INSERT INTO observability.migration_versions_new (version, dirty, sequence)
+    VALUES ($N, 0, 1);
+  "
+done
+```
+
+Each node is seeded **independently** — these are local tables by design. The engine stays `MergeTree` (not `ReplicatedMergeTree`) on purpose; it matches what razor's driver expects (its `clickhouse.Config.ClusterName` is empty on purpose, see the `// TODO(recover this when replicated is stable)` comment in razor's `store_setup.go`).
+
+### 4.4 Cross-node verification before you scale razor back up
+
+Every node must show the same `(version, dirty)`:
+
+```bash
+for NODE in "${NODES[@]}"; do
+  printf '%-40s ' "$NODE"
+  clickhouse-client -h "${NODE%:*}" --port "${NODE##*:}" \
+    --user "$CH_USER" --password "$CH_PW" --query \
+    "SELECT version, dirty, sequence FROM observability.migration_versions_new ORDER BY sequence DESC LIMIT 1"
+done
+```
+
+Expected output: every row is `${N} 0 1`. If any node differs, re-run §4.3 on that node before proceeding.
+
+### 4.5 Scale razor back up
+
+```bash
+kubectl -n cpaas-system patch platformlogforward platform-default --type merge \
+  -p "{\"spec\":{\"razor\":{\"replicas\": $ORIG_REPLICAS}}}"
+
+# Wait until the desired number of razor pods are Ready
+kubectl -n cpaas-system rollout status deploy/razor --timeout=300s
+```
+
+## 5. Verification
+
+### 5.1 razor init loop should complete cleanly
+
+```bash
+kubectl -n cpaas-system logs -l app.kubernetes.io/name=razor --tail=400 | \
+  grep -E 'initialize|Migration up done|dirty|ErrNoChange|service'
+```
+
+You should see every one of the `shards × replicas` iterations reach `Migration up done`, with no `Try to do recover from dirty` lines in between. There should be no `UNKNOWN_TABLE` / `TABLE_ALREADY_EXISTS` in the razor log either.
+
+### 5.2 PLF readiness
+
+```bash
+kubectl -n cpaas-system get platformlogforward platform-default \
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
+```
+
+The `Ready` condition should be `True`. A previously-stuck `RazorPodsNotReady` reason should clear within one reconcile cycle.
+
+### 5.3 End-to-end write freshness
+
+Pick any one direct per-node CH address and confirm that aggregate-vector keeps writing. On a cluster with live traffic, log tables should have a `max(timestamp)` within the last couple of minutes:
+
+```bash
+NODE=${NODES[0]}
+clickhouse-client -h "${NODE%:*}" --port "${NODE##*:}" --user "$CH_USER" --password "$CH_PW" --query "
+SELECT table, max(timestamp) FROM (
+  SELECT 'audit'        AS table, timestamp FROM observability.audit         WHERE timestamp > now() - INTERVAL 10 MINUTE
+  UNION ALL SELECT 'log_workload', timestamp FROM observability.log_workload WHERE timestamp > now() - INTERVAL 10 MINUTE
+  UNION ALL SELECT 'event',        timestamp FROM observability.event        WHERE timestamp > now() - INTERVAL 10 MINUTE
+) GROUP BY table FORMAT PrettyCompact"
+```
+
+## 6. When to re-run this procedure
+
+This fix is **symptom-level**. The underlying service-format fragment behaviour on razor is unchanged, and `migration_versions_new` is still a per-node `MergeTree`. Trigger a repeat **before razor restarts** in any of the following situations:
+
+- **`log-storage-operator` is upgraded** and the new release ships additional migration files (`N` grows). razor will try to apply the new migration on whichever node the LB routes to; the resulting INSERT into `migration_versions_new` lands on that one node only, and the account splits again. Run §4 with the new `N` after the upgrade.
+- **The razor image is upgraded.** Same reason as above — the bundled `/migrations` can change.
+- **The `dirty=1` flag appears on any node.** Any node that sees a failing migration mid-flight will set `dirty=1`, which on razor's next restart triggers its `dropMigration` path — safe when it stays local to the per-node `MergeTree` (the dropped node will self-heal the next time the LB routes razor to it, because every migration SQL is `CREATE … IF NOT EXISTS ON CLUSTER`), but if you want a clean state right away, re-run §4.
+
+For a permanent fix the component owners need to either:
+
+- give razor a real `--clickhouse-services=<url>,<url>,…` flag (list of per-node endpoints, no fragment trick), and have `log-storage-operator` populate it from a `spec.externalStorage.endpoints` field (symmetric to the existing OpenSearch one); or
+- remove razor's startup `cm.Up()` call entirely in external-storage mode, since the `schema-migrations` Job already owns schema creation under `ON CLUSTER`.
+
+Either change lands through a razor / log-storage-operator release and is tracked outside of this page.
+
+## 7. When this procedure does not finish cleanly
+
+### `CREATE TABLE … ReplicatedMergeTree …` shows up in the razor log afterwards
+
+You used `ReplicatedMergeTree` for `migration_versions_new` in a prior attempt and did not clean up Keeper. Drop the table with `SYNC` on cluster, then remove the stale Keeper replica path, then re-run §4:
+
+```bash
+# In the CH client (direct to one node):
+DROP TABLE IF EXISTS observability.migration_versions_new ON CLUSTER '<cluster>' SYNC;
+SYSTEM DROP REPLICA '<replica-name>' FROM ZKPATH '<zookeeper-path>';
+```
+
+### `Code: 36 BAD_ARGUMENTS … Table engine MergeTree doesn't support …`
+
+CH version mismatch on one of the nodes. Run `SELECT version()` directly on that node and compare with the others; the usual cause is that an SRE upgraded one node and not the rest. Restore the straggler to the same CH version as the rest of the cluster, then re-run §4.
+
+### razor still reports `Failed to get version` after re-seed
+
+Confirm that razor is really hitting `observability.migration_versions_new` and not another database:
+
+```bash
+kubectl -n cpaas-system get deploy razor \
+  -o jsonpath='{range .spec.template.spec.containers[0].args[*]}  {@}{"\n"}{end}' | \
+  grep -E 'clickhouse-database|clickhouse-migration-table'
+```
+
+The database name must match the one you seeded in §4.3 (default `observability`), and the migration-table name must match (default `migration_versions_new`). If the SRE on the previous shift overrode either, seed into the override instead of the defaults.
+
+## Related topics
+
+- [How to Diagnose the Logging Pipeline On Site](./pipeline-diagnosis.mdx) — field guide to decide which layer to look at before coming to this page.
+- [How to Tune PlatformLogForward](./plf-tuning.mdx) — the knob reference for razor and aggregate-vector; the PLF patch in §4.2 / §4.5 is covered there.
+- [Troubleshooting the Logging Stack](./troubleshooting.mdx) — symptom-first knowledge base for other logging incidents.
