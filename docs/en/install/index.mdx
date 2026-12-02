@@ -8,9 +8,9 @@ This chapter installs the logging stack on a fresh platform. If you are moving a
 
 The stack has three parts and installs in this order:
 
-1. **Log storage** — deploy either ClickHouse or OpenSearch, plus Kafka, then install the Log Storage operator and hand the endpoints to it. This runs on every storage cluster.
-2. **Log Collector** — install the collector Cluster Plugin on every cluster whose logs, events, or audit records must be collected, and point it at the storage cluster.
-3. **Log Essentials** — install once on the `global` cluster; publishes the query APIs used by the console.
+1. **Log Essentials** — install **first**, once on the `global` cluster. Publishes the log / event / audit query APIs used by the console and is a hard dependency for the other logging plugins (the Log Collector install blocks if the Log Essentials CRs are not registered yet).
+2. **Log storage** — deploy either ClickHouse or OpenSearch, plus Kafka, then install the Log Storage operator and hand the endpoints to it. This runs on every storage cluster.
+3. **Log Collector** — install the collector Cluster Plugin on every cluster whose logs, events, or audit records must be collected, and point it at the storage cluster.
 
 At the end, the ACP console can query the collected data in **Operations Center** > **Logs**.
 
@@ -46,15 +46,56 @@ For a side-by-side comparison of ClickHouse and OpenSearch, see [Log Component S
 
 :::
 
-## 1. Install log storage
+## 1. Install Log Essentials \{#1-install-log-essentials}
+
+**Run on the `global` cluster. Install this first — before the Log Storage operator and before the Log Collector.** Log Essentials publishes the log, event, and audit query APIs (CRDs under `logs.alauda.io` and the related `log.alauda.io` ones) that both the console and the Log Collector install path depend on; installing the Log Collector against a `global` cluster that has not yet seen these CRDs fails admission. Install once per platform; the install flow is unchanged from earlier releases.
+
+### Console
+
+1. Navigate to **Marketplace** > **Cluster Plugins** and select the `global` cluster.
+2. Find **Alauda Container Platform Log Essentials** and click **Install** in its row.
+3. Accept the defaults and click **Install**.
+
+### YAML
+
+:::warning Edit before you apply
+Replace `spec.version: v4.4.0` with the actual version registered in your cluster: `kubectl get moduleconfigs | grep log-api` and copy a `log-api-v4.4.x` name. If the version is not registered, cluster-transformer rejects the ModuleInfo with `moduleconfig <name> not found`. The `metadata.name` (`global-log-api`) and `metadata.labels.cpaas.io/cluster-name` (`global`) are fixed — the log-api Cluster Plugin runs only on the `global` cluster.
+:::
+
+```yaml
+apiVersion: cluster.alauda.io/v1alpha1
+kind: ModuleInfo
+metadata:
+  annotations:
+    cpaas.io/display-name: log-api
+    cpaas.io/module-name: '{"en": "Alauda Container Platform Log Essentials", "zh": "Alauda Container Platform Log Essentials"}'
+  labels:
+    cpaas.io/cluster-name: global
+    cpaas.io/module-name: log-api
+    cpaas.io/module-type: plugin
+    cpaas.io/product: Platform-Center
+  name: global-log-api
+spec:
+  version: v4.4.0                                   # substitute the version reported by ModuleConfig
+```
+
+### Verify
+
+```bash
+kubectl get moduleinfo -l cpaas.io/module-name=log-api
+```
+
+The `STATUS` column must be `Running` before you move on to the storage install.
+
+## 2. Install log storage
 
 Do this on every cluster that will store logs.
 
-### 1.1 Prepare the external components
+### 2.1 Prepare the external components
 
 The storage side depends on two external systems: a **Kafka** cluster (mandatory) and a **ClickHouse** or **OpenSearch** cluster (choose one). Prepare them before installing the Log Storage operator.
 
-#### 1.1.1 Kafka
+#### 2.1.1 Kafka
 
 Kafka buffers records between the collector and the storage backend. Both ClickHouse and OpenSearch backends require it.
 
@@ -67,7 +108,7 @@ Kafka buffers records between the collector and the storage backend. Both ClickH
 | Account ACLs | One SASL account with `Read`, `Write`, `Create`, `Delete`, `Describe` on all three topics, and `Read`, `Describe` on the three consumer groups `alauda_log`, `alauda_event`, `alauda_audit`. |
 | Broker config | `message.max.bytes` and `replica.fetch.max.bytes` at least `10 MiB` so audit batches that occasionally exceed 1 MiB are not rejected. |
 
-If you already run a Kafka cluster, provision the account, topics, and ACLs on it and continue to Section 1.1.2.
+If you already run a Kafka cluster, provision the account, topics, and ACLs on it and continue to Section 2.1.2.
 
 **Using Alauda Container Platform Kafka.** ACP ships its own Kafka product (Alauda Kafka Operator, delivered as a separate cluster plugin). For the full install, tuning, and operations guide, see the [Alauda Container Platform Kafka documentation](https://docs.alauda.io/kafka).
 
@@ -283,7 +324,7 @@ spec:
         host: "*"
 ---
 # 4. The three topics. `spec.topicName` must match the values you put in
-# the Kafka connection Secret in Section 1.3 and the ACL literal names
+# the Kafka connection Secret in Section 2.3 and the ACL literal names
 # in step 3. Set `replicas` to `1` for a single-node evaluation cluster
 # and `3` for a production three-broker cluster.
 apiVersion: middleware.alauda.io/v1
@@ -333,10 +374,10 @@ spec:
 ```
 
 :::info Two names, one topic
-The CR's `metadata.name` is a DNS-safe kebab-case name (`alauda-log-topic`) and `spec.topicName` is the actual name the broker exposes (`ALAUDA_LOG_TOPIC`, uppercase with underscores). Alauda Container Platform Log Collector and the storage operator always read the broker-side name, so the values you paste into the Kafka connection Secret in Section 1.3 must match `spec.topicName`, not `metadata.name`.
+The CR's `metadata.name` is a DNS-safe kebab-case name (`alauda-log-topic`) and `spec.topicName` is the actual name the broker exposes (`ALAUDA_LOG_TOPIC`, uppercase with underscores). Alauda Container Platform Log Collector and the storage operator always read the broker-side name, so the values you paste into the Kafka connection Secret in Section 2.3 must match `spec.topicName`, not `metadata.name`.
 :::
 
-#### 1.1.2 ClickHouse or OpenSearch
+#### 2.1.2 ClickHouse or OpenSearch
 
 Pick one backend per storage cluster. See [Log Component Selection Guide](../architecture/component_suggestion.mdx) if you have not decided.
 
@@ -351,7 +392,7 @@ Pick one backend per storage cluster. See [Log Component Selection Guide](../arc
 | Database | ACP baseline default: `observability`. Must exist before installing the storage operator. |
 | Account | One account with full DDL/DML permission on the target database. ACP baseline default: `platform-logging`. |
 
-**Cluster topology.** Choose one of the profiles below and use the same shards / replicas values when you fill in `PlatformLogForward` in Section 1.4. Setting the `PlatformLogForward` values lower silently leaves shards or replicas unused; setting them higher makes the data path try to reach nodes that do not exist.
+**Cluster topology.** Choose one of the profiles below and use the same shards / replicas values when you fill in `PlatformLogForward` in Section 2.4. Setting the `PlatformLogForward` values lower silently leaves shards or replicas unused; setting them higher makes the data path try to reach nodes that do not exist.
 
 | Profile | Shards | Replicas | Total nodes |
 | --- | --- | --- | --- |
@@ -378,9 +419,9 @@ If you already run a ClickHouse cluster, ensure the database and the logging acc
 If you already run an OpenSearch cluster, ensure `analysis-ik` is installed on every node and the logging account exists. To build a cluster from scratch, follow the Alauda Container Platform OpenSearch product documentation.
 
 
-### 1.2 Install the Log Storage Operator
+### 2.2 Install the Log Storage Operator
 
-**Alauda Container Platform Log Storage Management** is an Operator (package `log-storage-operator`, from the `platform` CatalogSource). Install it through OperatorHub on the storage cluster; it deploys `log-storage-operator` in `cpaas-system`. One Operator covers both ClickHouse and OpenSearch backends; the backend choice is made in the `PlatformLogForward` you create in Section 1.4, not in the Operator install form.
+**Alauda Container Platform Log Storage Management** is an Operator (package `log-storage-operator`, from the `platform` CatalogSource). Install it through OperatorHub on the storage cluster; it deploys `log-storage-operator` in `cpaas-system`. One Operator covers both ClickHouse and OpenSearch backends; the backend choice is made in the `PlatformLogForward` you create in Section 2.4, not in the Operator install form.
 
 #### Console
 
@@ -418,7 +459,7 @@ kubectl -n cpaas-system get deployment log-storage-operator-controller-manager
 
 The CSV `PHASE` must be `Succeeded`, and the Deployment `READY` column must show all replicas ready, for example `2/2`.
 
-### 1.3 Create the connection Secrets
+### 2.3 Create the connection Secrets
 
 Two Secrets in `cpaas-system` carry the endpoint and credentials for the external stack. `log-storage-operator` reads them by whatever name the `PlatformLogForward` points at through `spec.{externalMessageQueue,externalStorage}.secretRef.name`; the default names shown below (`platform-default-mq-conn`, `platform-default-ch-conn`, `platform-default-os-conn`) are a convention, not an operator contract. Standalone clusters and workload clusters can leave them as-is.
 
@@ -430,14 +471,14 @@ The primary `global` cluster and any `global` cluster without disaster recovery 
 
 Every command in this section runs on the storage cluster.
 
-#### 1.3.1 Kafka Secret
+#### 2.3.1 Kafka Secret
 
 Required for both backends.
 
 :::warning Edit before you apply
-- `bootstrap`: the FQDN:port of your Kafka's bootstrap Service. The example `cpaas-kafka-kafka-bootstrap.cpaas-system.svc:9092` matches the plain SASL listener on the RdsKafka from Section 1.1.1; change the hostname if your RdsKafka has a different name, and change the port to `:9093` only if you additionally enabled a `tls:` listener in the RdsKafka.
+- `bootstrap`: the FQDN:port of your Kafka's bootstrap Service. The example `cpaas-kafka-kafka-bootstrap.cpaas-system.svc:9092` matches the plain SASL listener on the RdsKafka from Section 2.1.1; change the hostname if your RdsKafka has a different name, and change the port to `:9093` only if you additionally enabled a `tls:` listener in the RdsKafka.
 - `kafkaClusterName`: the `metadata.name` of your `RdsKafka` CR.
-- `username`: the SASL account you created with `RdsKafkaUser` (Section 1.1.1 uses `platform-logging`).
+- `username`: the SASL account you created with `RdsKafkaUser` (Section 2.1.1 uses `platform-logging`).
 - `password`: resolve from `KafkaUser.spec.authentication.password.valueFrom` (plaintext — operator reads this Secret, not the K8s SASL Secret the broker reads). The retrieval command is below the manifest.
 - **TLS is off by default** in this example (plain SASL on `:9092`). If you enabled the `tls:` listener in the RdsKafka, add a `tls.ca:` key with the broker CA PEM (readable from Secret `<RdsKafka name>-cluster-ca-cert`, key `ca.crt`) and point `bootstrap` at `:9093`.
 
@@ -454,7 +495,7 @@ type: Opaque
 stringData:
   # Required. Comma-separated host:port. The bootstrap Service name is
   # `<RdsKafka name>-kafka-bootstrap` and the plain SASL listener runs on
-  # :9092. Defaults in this example match the RdsKafka in Section 1.1.
+  # :9092. Defaults in this example match the RdsKafka in Section 2.1.
   bootstrap: "cpaas-kafka-kafka-bootstrap.cpaas-system.svc:9092"
 
   # Required. Name of the Kafka cluster CR.
@@ -490,7 +531,7 @@ kubectl -n cpaas-system get svc cpaas-kafka-kafka-bootstrap
 
 # Kafka SASL password — resolve the real source Secret from the KafkaUser
 # `spec.authentication.password.valueFrom`, then read `.data.<key>` from it.
-# This works whether the SRE picked a custom name in Section 1.1.1 or let
+# This works whether the SRE picked a custom name in Section 2.1.1 or let
 # strimzi auto-generate the password (in which case the password lands in
 # the Secret whose name equals the KafkaUser name).
 NS=cpaas-system
@@ -519,7 +560,7 @@ kubectl apply -f platform-default-mq-conn.yaml
 Do not add `tls.insecure_skip_verify: "true"`. When the listener uses TLS, provide `tls.ca`; when it uses plain text, omit `tls.ca` and connect on the plain port.
 :::
 
-#### 1.3.2 ClickHouse Secret
+#### 2.3.2 ClickHouse Secret
 
 Skip this section if you use OpenSearch.
 
@@ -587,7 +628,7 @@ kubectl apply -f platform-default-ch-conn.yaml
 Do not add `tls.insecure_skip_verify: "true"`. Provide `tls.ca` for HTTPS endpoints; omit it for plain HTTP endpoints.
 :::
 
-#### 1.3.3 OpenSearch Secret
+#### 2.3.3 OpenSearch Secret
 
 Skip this section if you use ClickHouse.
 
@@ -628,14 +669,14 @@ kubectl apply -f platform-default-os-conn.yaml
 The OpenSearch Secret does not carry a `tls.ca` field. The platform connects to OpenSearch with certificate verification disabled, so a private-CA endpoint needs no CA material here. Use `https://` in `endpoints` and the connection succeeds regardless of the issuer.
 :::
 
-### 1.4 Create the PlatformLogForward
+### 2.4 Create the PlatformLogForward
 
 `PlatformLogForward` (PLF) is the cluster-scoped CR that `log-storage-operator` watches to build the data path. It is always named `platform-default`, and there is exactly one per storage cluster.
 
 :::warning Edit before you apply
 Three sections are environment-specific — pick values that match your cluster size before `kubectl apply`:
 
-- **`externalStorage.shards` / `.replicas`** must match the ClickHouse profile you picked in Section 1.1.2. Setting these lower than the ClickHouse topology silently leaves nodes unused; setting them higher makes the data path reach for nodes that do not exist. Single-node evaluation = `1 / 1`; three-node HA = `1 / 3`; six-node scale-out = `2 / 3`; nine-node scale-out = `3 / 3`.
+- **`externalStorage.shards` / `.replicas`** must match the ClickHouse profile you picked in Section 2.1.2. Setting these lower than the ClickHouse topology silently leaves nodes unused; setting them higher makes the data path reach for nodes that do not exist. Single-node evaluation = `1 / 1`; three-node HA = `1 / 3`; six-node scale-out = `2 / 3`; nine-node scale-out = `3 / 3`.
 - **`aggregateVector.replicas`** scales the Kafka→ClickHouse ingest tier. Evaluation = `1`; production = `3` (operator default) and up for high ingest throughput.
 - **`razor.replicas` and `razor.resources`** scale the query-plane serving razor-api. Example values below are a reasonable per-pod baseline; production sites with heavy query load should raise replicas (3+) and tune the limits for the expected concurrent-query budget.
 
@@ -652,8 +693,8 @@ spec:
     type: clickhouse                                # required for ClickHouse
   externalStorage:
     type: clickhouse
-    shards: 1                                       # match the profile from Section 1.1.2
-    replicas: 1                                     # match the profile from Section 1.1.2
+    shards: 1                                       # match the profile from Section 2.1.2
+    replicas: 1                                     # match the profile from Section 2.1.2
     secretRef:
       name: platform-default-ch-conn
       namespace: cpaas-system
@@ -766,7 +807,7 @@ For OpenSearch, replace `platform-default-ch-conn` with `platform-default-os-con
 If the cluster genuinely holds legacy logging data (`AppRelease/logclickhouse` exists, or PVCs from a previous ACP release are still bound), stop here and follow [Upgrade from Log Storage for Elasticsearch](../upgrade/legacy-elasticsearch.mdx) and [Historical Data Migration](../migration/index.mdx) instead.
 :::
 
-## 2. Install Log Collector
+## 3. Install Log Collector
 
 Install this Cluster Plugin on every cluster whose logs, events, or audit records must be collected. That includes the `global` cluster if its own data must be collected.
 
@@ -855,47 +896,6 @@ kubectl get moduleinfo -l cpaas.io/module-name=logagent
 ```
 
 Every collector cluster's row must show `STATUS=Running`.
-
-## 3. Install Log Essentials
-
-**Run on the `global` cluster.** Install once per platform. The install flow is unchanged from earlier releases.
-
-### Console
-
-1. Navigate to **Marketplace** > **Cluster Plugins** and select the `global` cluster.
-2. Find **Alauda Container Platform Log Essentials** and click **Install** in its row.
-3. Accept the defaults and click **Install**.
-
-### YAML
-
-:::warning Edit before you apply
-Replace `spec.version: v4.4.0` with the actual version registered in your cluster: `kubectl get moduleconfigs | grep log-api` and copy a `log-api-v4.4.x` name. If the version is not registered, cluster-transformer rejects the ModuleInfo with `moduleconfig <name> not found`. The `metadata.name` (`global-log-api`) and `metadata.labels.cpaas.io/cluster-name` (`global`) are fixed — the log-api Cluster Plugin runs only on the `global` cluster.
-:::
-
-```yaml
-apiVersion: cluster.alauda.io/v1alpha1
-kind: ModuleInfo
-metadata:
-  annotations:
-    cpaas.io/display-name: log-api
-    cpaas.io/module-name: '{"en": "Alauda Container Platform Log Essentials", "zh": "Alauda Container Platform Log Essentials"}'
-  labels:
-    cpaas.io/cluster-name: global
-    cpaas.io/module-name: log-api
-    cpaas.io/module-type: plugin
-    cpaas.io/product: Platform-Center
-  name: global-log-api
-spec:
-  version: v4.4.0                                   # substitute the version reported by ModuleConfig
-```
-
-### Verify
-
-```bash
-kubectl get moduleinfo -l cpaas.io/module-name=log-api
-```
-
-The `STATUS` column must be `Running`.
 
 ## 4. Verify end-to-end
 
