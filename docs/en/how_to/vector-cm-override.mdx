@@ -11,7 +11,7 @@ For a short-term investigation or a temporary workaround, you can pin the Config
 :::warning
 This is an escape hatch, not a supported configuration surface. Use it only when you have a specific short-term reason and remove it as soon as the reason is gone.
 
-If your change is long-term, request a first-class field on the CR spec (or use the existing knobs in [How to Tune the aggregate-vector Sink](./aggvec-sink-tuning.mdx)) instead of leaving the annotation on for a whole release.
+If your change is long-term, request a first-class field on the CR spec (or use the existing knobs in [How to Tune PlatformLogForward](./plf-tuning.mdx)) instead of leaving the annotation on for a whole release.
 :::
 
 ## Which ConfigMaps accept the annotation
@@ -121,6 +121,6 @@ Remove the annotation on any ConfigMap that no longer needs it, verify the CR sp
 
 ## Related Topics
 
-- [How to Tune the aggregate-vector Sink](./aggvec-sink-tuning.mdx) — the supported knobs that most tuning requests fit into.
+- [How to Tune PlatformLogForward](./plf-tuning.mdx) — the supported knobs that most tuning requests fit into.
 - [How to Forward Logs to an External System with LogForward](./log_forward.mdx) — the CR that produces `logforward-<name>` ConfigMaps.
 - [Installation](../install/index.mdx) — the PLF creation flow.

@@ -1,0 +1,431 @@
+---
+weight: 40
+---
+
+# How to Tune PlatformLogForward (razor, aggregate-vector, sinks)
+
+`PlatformLogForward` (`platform-default`, one per storage cluster) is the single CR an SRE edits to tune the storage-side of the logging stack. `log-storage-operator` watches it and rolls `razor` / `aggregate-vector` automatically whenever a knob changes — no `kubectl rollout restart` is needed.
+
+This page is the complete reference for every knob you can set, grouped by what it tunes:
+
+- **Replicas and resources** — scale razor and aggregate-vector up or down.
+- **Node placement** — pin the two Deployments to infra nodes.
+- **Runtime arguments** — short-term feature flags / `--log-level`.
+- **Sink tuning** — batching, buffering, retry, concurrency on the aggregate-vector → ClickHouse / OpenSearch write path.
+- **Retention** — TTL and hot-cold tiered storage on the ClickHouse side.
+
+At the end of the page there is an **annotated PLF template with every settable field**. SREs can copy it, trim the blocks they do not need, and apply.
+
+## Before you begin
+
+- **Alauda Container Platform Log Storage Management** installed on the storage cluster, and `PlatformLogForward/platform-default` is `Ready`. See [Installation](../install/index.mdx).
+- You edit the live CR with `kubectl edit platformlogforward platform-default`, or re-apply a YAML file. `log-storage-operator` reconciles on every change.
+- Every field on this page is optional. Fields you do not set follow the platform default; upgrading a cluster that has never touched these knobs is a no-op.
+
+:::warning Which backend block is active
+The `clickhouse` sink block under `spec.aggregateVector.sinks` is only rendered when `spec.externalStorage.type` is `clickhouse`. The `opensearch` block is only rendered when the type is `opensearch`. Setting a knob for the other backend on a running cluster is a silent no-op — the values sit in the CR but never reach Vector. The same rule applies to the `spec.clickhouse.*` retention block: it is only active when the platform manages the CH cluster (no `externalStorage`).
+
+Verify the backend with:
+
+```bash
+kubectl get platformlogforward platform-default \
+  -o jsonpath='{.spec.externalStorage.type}'
+```
+:::
+
+## 1. Replicas and resources
+
+Both razor and aggregate-vector expose `replicas` and `resources` as first-class CRD fields. The operator defaults are tuned for the medium profile from [Log Component Capacity Planning](../architecture/capacity_planning.mdx); drop replicas to `1` on a single-node evaluation cluster, and raise them when you grow past the default profile.
+
+### razor
+
+`spec.razor` fields:
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `replicas` | integer (≥ 1) | `2` | Scales the query-plane serving razor-api. Drop to `1` on an evaluation cluster, raise to `3+` on sites with heavy query concurrency. |
+| `resources` | `corev1.ResourceRequirements` | unset (operator baseline) | Sets both the request and the limit on the razor container. See the recommended tier table below. |
+| `image` | string | unset (CSV `relatedImages` pin) | Override only for hotfix testing. Leave empty in production — the CSV pins the supported digest. |
+| `nodes` | string list | unset | Hostname list to pin razor pods onto (local-PV CH scenarios only). Dynamic-SC installs leave this empty. |
+
+### aggregate-vector
+
+`spec.aggregateVector` fields:
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `replicas` | integer (≥ 1) | `3` | Scales the Kafka → ClickHouse / OpenSearch ingest tier. Drop to `1` on an evaluation cluster, raise above `3` when Kafka consumer lag grows faster than the storage backend ingests. |
+| `resources` | `corev1.ResourceRequirements` | unset (operator baseline) | Sets both the request and the limit on the aggregate-vector container. |
+
+### Recommended tier
+
+Resources and replicas should be sized against the ClickHouse profile you deploy (see [Log Component Capacity Planning](../architecture/capacity_planning.mdx)).
+
+| CH profile | aggregate-vector replicas | aggregate-vector limits | razor replicas | razor limits |
+| --- | --- | --- | --- | --- |
+| Single node (evaluation) | 1 | 2C / 4G | 1 | 1C / 1G |
+| Three nodes (1 × 3) | 2 | 2C / 4G | 2 | 1C / 1G |
+| Six nodes (2 × 3) | 2 | 4C / 8G | 2 | 2C / 2G |
+| Nine nodes (3 × 3) | 3 | 4C / 8G | 3 | 2C / 2G |
+
+For OpenSearch backends, use the ClickHouse three-node column as the baseline; raise aggvec replicas to `3` only when `opensearch` bulk breaker symptoms appear.
+
+### When to change
+
+| Symptom | Field to change | Direction |
+| --- | --- | --- |
+| aggregate-vector pod CPU sustained > 80 % with Kafka consumer lag climbing | `spec.aggregateVector.replicas` or `.resources.limits.cpu` | Raise. Replicas first (horizontal); if lag persists past 3 replicas per profile, also raise CPU limits. |
+| aggregate-vector `OOMKilled` events | `spec.aggregateVector.resources.limits.memory` | Raise. Keep `requests.memory` close to the limit to prevent eviction. |
+| razor pod CPU sustained > 80 % AND the collector-side (nevermore) log forward buffer climbs | `spec.razor.resources.limits.cpu` | Raise to `2`–`4`; add replicas only when a single razor pod is already at its CPU limit. |
+| razor-api `429 Too Many Requests` under heavy console query load | `spec.razor.replicas` | Raise. Query load scales out cleanly. |
+| razor `OOMKilled` | `spec.razor.resources.limits.memory` | Raise. |
+| Platform shrinking from medium to single-node evaluation | `.replicas` of both | Drop both to `1`. |
+
+## 2. Node placement
+
+Pin razor and aggregate-vector to specific nodes (usually infra nodes) with `nodeSelector` and `tolerations`. Empty `tolerations` fall back to `config.DefaultControlPlaneTolerations` (4 platform-component tolerations: master, control-plane, cpaas-system, infra), so you only need to set them when your node pool uses a different taint.
+
+Both `spec.razor` and `spec.aggregateVector` accept:
+
+| Field | Type |
+| --- | --- |
+| `nodeSelector` | `map[string]string` |
+| `tolerations` | `[]corev1.Toleration` |
+
+See [How to Place the Logging Workloads on Infra Nodes](./infra_nodes.mdx) for the full infra-node playbook.
+
+## 3. Runtime arguments (feature flags, log-level)
+
+Both components let the SRE append extra CLI args to the container entrypoint:
+
+| Field | Type | When to use |
+| --- | --- | --- |
+| `spec.razor.arguments` | string list | Short-term troubleshooting: raise log level, toggle a feature flag, apply a one-off workaround. Appended after operator-derived args (like `--clickhouse-endpoint`). |
+| `spec.aggregateVector.arguments` | string list | Same, for the Vector binary. Appended after the operator-derived `--config`. |
+
+Remove the overrides as soon as the incident is resolved — these are not meant to live in the CR forever. For long-term behavior changes, request a first-class CRD field, or use [How to Override the aggregate-vector Configuration](./vector-cm-override.mdx) for Vector-specific tweaks.
+
+## 4. Sink tuning (aggregate-vector → ClickHouse / OpenSearch)
+
+`aggregate-vector` reads records from Kafka and writes them into ClickHouse or OpenSearch. Its batching, buffering, retry, and concurrency defaults suit the vast majority of clusters. Reach for the sink knobs when you observe **one specific symptom** in production; do not preemptively change defaults.
+
+| Symptom | Sink | Field(s) to consider |
+| --- | --- | --- |
+| ClickHouse logs show frequent `TooManyParts` / `max_partitions_per_insert_block` | ClickHouse | `requestConcurrency` (lower to a fixed value), `batchMaxEvents` (larger flush) |
+| ClickHouse HTTP `413 Payload Too Large` | ClickHouse | `batchMaxBytes` (lower) |
+| Audit ingest latency too high | ClickHouse or OpenSearch | `batchTimeoutSecs` (lower) |
+| Kafka lag climbs even though the storage backend looks idle | either | `bufferMaxEvents` (larger) |
+| Pod memory pressure or `Killed` events on `aggregate-vector` | either | `bufferMaxEvents` (smaller) |
+| OpenSearch bulk breaker trips (`network.breaker.inflight_requests`) | OpenSearch | `batchMaxBytes` (lower) |
+| OpenSearch cluster rolls or GC pauses cause temporary write failure | OpenSearch | `requestRetryMaxDurationSecs` (up to `3600`) |
+| Repeated OpenSearch `es_rejected_execution_exception` triggers "duplicate index" alerts on your side | OpenSearch | `retryPartial: false` (see caveat) |
+
+If your symptom is not on this list, capture the storage-side error before tuning; changing a knob without a specific reason usually makes things worse.
+
+### ClickHouse sink knobs
+
+Set under `spec.aggregateVector.sinks.clickhouse`.
+
+| Field | Type | Default | When to change |
+| --- | --- | --- | --- |
+| `batchMaxEvents` | integer (≥ 1) | `50000` | Raise to make ClickHouse flushes larger and less frequent when the CH cluster reports too many small parts. Lower for audit if flush latency matters. |
+| `batchMaxBytes` | integer (≥ 1024) | `52428800` (50 MB) | Lower when ClickHouse returns `413 Payload Too Large` or when the network to CH is slow enough that a large flush hits a timeout. |
+| `batchTimeoutSecs` | integer (≥ 1) | `60` | Lower for real-time-sensitive log types (typically audit). |
+| `bufferMaxEvents` | integer (≥ 1) | `50000` | Raise when the ingest pipeline back-pressures Kafka consumption too often. Lower when the pod memory limit is tight. |
+| `bufferWhenFull` | `block` \| `drop_newest` | `block` | Change to `drop_newest` only for non-compliance workloads where the platform is allowed to drop the newest events instead of back-pressuring Kafka. |
+| `requestConcurrency` | `adaptive` \| `fixed` \| positive integer | `adaptive` (Vector default) | Set to a fixed positive integer like `"4"` when ClickHouse cannot keep up with adaptive concurrency (typical smoking gun is `TooManyParts`). |
+| `requestRetryAttempts` | integer (≥ -1) | `-1` (infinite) | Cap to a positive integer only when you need alerting on repeated CH failure rather than transparent retry. |
+| `requestRetryMaxDurationSecs` | integer (≥ 1) | `30` | Raise to `3600` on clusters where ClickHouse rolls or has short outage windows in the 30–120 s range. |
+
+Notes:
+
+- The Vector `buffer.type` is always `memory` and is not tunable. Kafka is the durable buffer; a second on-disk buffer inside Vector would duplicate durability without extra safety. When the memory buffer fills, Vector back-pressures the Kafka source and records stay on the broker; a Vector restart replays them from the last committed offset.
+- `requestConcurrency` accepts three forms: the strings `"adaptive"` or `"fixed"`, or a positive integer written as a string (for example `"4"`). The platform renders quoted strings as quoted strings and integer strings as bare integers in the Vector configuration.
+
+### OpenSearch sink knobs
+
+Set under `spec.aggregateVector.sinks.opensearch`. The same knobs apply to the legacy Elasticsearch backend (`output.type: elasticsearch`).
+
+| Field | Type | Default | When to change |
+| --- | --- | --- | --- |
+| `batchMaxBytes` | integer (≥ 1024) | `5242880` (5 MB) | The most important OpenSearch knob. Raise to `10485760` (10 MB) on OpenSearch clusters with large heap; lower when you see the bulk breaker (`network.breaker.inflight_requests`) trip with HTTP 429. |
+| `batchMaxEvents` | integer (≥ 1) | `100000` | Rarely the primary throttle; `batchMaxBytes` and `batchTimeoutSecs` usually flush first. Lower if you want event count to drive flushes. |
+| `batchTimeoutSecs` | integer (≥ 1) | `60` | Lower for real-time-sensitive log types. |
+| `bufferMaxEvents` | integer (≥ 1) | `50000` | Raise when Kafka lag climbs even though OpenSearch is idle; lower when pod memory is tight. |
+| `requestRetryMaxDurationSecs` | integer (≥ 1) | `3600` (1 h) | The default suits OpenSearch rolls and GC pauses. Lower it only on very stable OpenSearch environments where a 1-hour retry window creates noise; raise is rarely useful. |
+| `retryPartial` | boolean | `true` | Whether item-level partial failures (`es_rejected_execution_exception`, `too_many_requests`) are retried instead of silently dropped. Keep `true` unless you have a specific reason to opt out. |
+
+`retryPartial: false` caveat: **only** disable partial-failure retry when you have a strong reason (for example, your monitoring cannot tolerate the duplicate-index alert that retries can trigger) and you have verified that duplicates are folded away by the platform's idempotent `bulk.action = create` + document `_id` pattern. In earlier ACP releases the default was effectively `false` and one production cluster silently dropped 79,000 records; the current default `true` exists to prevent that class of incident.
+
+Notes:
+
+- The Vector `buffer.type` is `memory` and `buffer.when_full` is `block`; neither is tunable. See the ClickHouse sink notes for the reasoning.
+- `compression: gzip`, `bulk.action: create`, and `api_version: v8` are fixed by the platform because they express the invariants of the OpenSearch write path (compression saves 3–5× on the wire; `create` + document `_id` keeps retries idempotent; `v8` avoids the removed `_type` field that OpenSearch 3.7 rejects). These are not exposed as knobs.
+
+## 5. Retention (platform-managed ClickHouse only)
+
+When the platform manages the ClickHouse cluster (`spec.externalStorage` is **not** set and `spec.clickhouse` is), the PLF carries the retention settings. On external-ClickHouse deployments these are managed on the external CH side by the customer DBA and `spec.clickhouse` is not valid.
+
+Hot retention (razor applies `ALTER TABLE ... MODIFY TTL`):
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `spec.clickhouse.ttl.audit` | `0` (never) | Days of hot retention for `audit` table. |
+| `spec.clickhouse.ttl.event` | `0` | `event` table. |
+| `spec.clickhouse.ttl.logPlatform` | `0` | `log_platform` table. |
+| `spec.clickhouse.ttl.logWorkload` | `0` | `log_workload` table. |
+| `spec.clickhouse.ttl.logKubernetes` | `0` | `log_kubernetes` table. |
+| `spec.clickhouse.ttl.logSystem` | `0` | `log_system` table. |
+| `spec.clickhouse.ttl.meter` | `0` | `meter` table. |
+
+Hot-cold tiered storage (ClickHouse S3 backing disk):
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `spec.clickhouse.tieredPolicy.enabled` | `false` | Turn on hot-cold tiered storage. |
+| `spec.clickhouse.tieredPolicy.storagePolicyName` | `s3_tiered` | CH `SETTINGS storage_policy` value. Must match the CH side `storage_configuration.xml`. |
+| `spec.clickhouse.tieredPolicy.coldVolumeName` | `cold` | CH volume name to migrate old parts to. |
+| `spec.clickhouse.coldTTL.*` | `0` | Days after which a part moves from hot volume to the cold volume. Fields mirror `spec.clickhouse.ttl.*`. |
+
+:::warning Tiered-policy fields are immutable after install
+`tieredPolicy`, `coldTTL`, and the S3 secrets (`s3DataSecretRef`, `s3ColdSecretRef`) are frozen on the first `apply`. CH only sets `storage_policy` at `CREATE TABLE` time, there is no `ALTER TABLE MODIFY SETTING` path, and a mid-life flip silently breaks TTL migrations. To change these values, delete and re-create the PLF.
+:::
+
+For full walkthroughs, see:
+
+- [How to Use S3 Storage with ClickHouse](./clickhouse-s3-storage.mdx)
+- [How to Set the Retention Time of Cold Data for a Project](./project-cold-data-retention.mdx)
+- [How to Set Platform-Default Log Retention](./platform-default-log-retention.mdx)
+
+## 6. Complete annotated PLF template — external ClickHouse
+
+This is the common 4.4 / 4.5 production shape: external CH, external Kafka, platform-managed razor and aggregate-vector. Every settable field is shown; delete any block you do not need.
+
+```yaml
+apiVersion: log.alauda.io/v1alpha1
+kind: PlatformLogForward
+metadata:
+  name: platform-default                            # Fixed singleton; do not change.
+spec:
+  # output.type is required on the ClickHouse branch (reads it for admission
+  # and provisioning). On the OpenSearch branch the operator ignores it and
+  # reads externalStorage.type instead. Omit entirely for FreshKafkaOnly.
+  output:
+    type: clickhouse                                # clickhouse | opensearch
+
+  # installMode defaults to Fresh. Adopt is set only by the operator's
+  # auto-migration path when upgrading from a chart-managed 4.2 / 4.3 stack.
+  # Do NOT hand-set Adopt.
+  # installMode: Fresh
+
+  # --- External storage: ClickHouse or OpenSearch ------------------------
+  externalStorage:
+    type: clickhouse                                # clickhouse | opensearch
+    # The connection secret: endpoint / cluster / database / username /
+    # password / tls.*. Shape documented at install/index.mdx §2.3.
+    secretRef:
+      name: platform-default-ch-conn
+      namespace: cpaas-system
+    # CH layout echoed to log-storage-operator. MUST match the
+    # ClickHouseInstallation shards x replicas. On the OpenSearch branch
+    # both are informational; set 1 / 1.
+    shards: 1
+    replicas: 3
+
+  # --- External Kafka -----------------------------------------------------
+  externalMessageQueue:
+    type: kafka
+    # bootstrap / kafkaClusterName / username / password / sasl_mechanism /
+    # topics.* / tls.*. Shape documented at install/index.mdx §2.3.
+    secretRef:
+      name: platform-default-mq-conn
+      namespace: cpaas-system
+
+  # --- aggregate-vector: Kafka -> CH/OS ingest tier -----------------------
+  aggregateVector:
+    replicas: 3                                     # §1. default 3; 1 on eval
+    resources:                                      # §1. match tier table
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    nodeSelector:                                   # §2. pin to infra nodes
+      node-role.kubernetes.io/infra: "true"
+    tolerations:                                    # §2. match infra taint
+      - key: node-role.kubernetes.io/infra
+        operator: Exists
+        effect: NoSchedule
+    arguments: []                                   # §3. one-off vector args
+    sinks:                                          # §4. sink-level knobs
+      clickhouse:                                   # only when externalStorage.type=clickhouse
+        batchMaxEvents: 50000
+        batchMaxBytes: 52428800
+        batchTimeoutSecs: 60
+        bufferMaxEvents: 50000
+        bufferWhenFull: block                       # block | drop_newest
+        requestConcurrency: "adaptive"              # adaptive | fixed | "<N>"
+        requestRetryAttempts: -1                    # -1 = infinite
+        requestRetryMaxDurationSecs: 30
+      opensearch:                                   # only when externalStorage.type=opensearch
+        batchMaxBytes: 5242880
+        batchMaxEvents: 100000
+        batchTimeoutSecs: 60
+        bufferMaxEvents: 50000
+        requestRetryMaxDurationSecs: 3600
+        retryPartial: true
+
+  # --- razor: log-query HTTP API + Kafka ingest callback ------------------
+  razor:
+    replicas: 2                                     # §1. default 2; 1 on eval
+    resources:                                      # §1. match tier table
+      requests:
+        cpu: "1"
+        memory: 512Mi
+      limits:
+        cpu: "4"
+        memory: 2Gi
+    nodeSelector:                                   # §2. pin to infra nodes
+      node-role.kubernetes.io/infra: "true"
+    tolerations:                                    # §2. match infra taint
+      - key: node-role.kubernetes.io/infra
+        operator: Exists
+        effect: NoSchedule
+    arguments: []                                   # §3. one-off razor args
+    # image: ""                                     # leave empty; CSV pin applies
+    # nodes: []                                     # local-PV CH hostname list; usually empty
+```
+
+## 7. Complete annotated PLF template — platform-managed ClickHouse
+
+Use this shape only when `log-storage-operator` provisions the ClickHouse cluster itself (no external CH). `spec.externalStorage` is omitted; `spec.clickhouse` drives the ClickHouseInstallation and the retention settings.
+
+```yaml
+apiVersion: log.alauda.io/v1alpha1
+kind: PlatformLogForward
+metadata:
+  name: platform-default
+spec:
+  output:
+    type: clickhouse
+
+  # --- External Kafka (still external in the recommended shape) ---------
+  externalMessageQueue:
+    type: kafka
+    secretRef:
+      name: platform-default-mq-conn
+      namespace: cpaas-system
+
+  # --- Platform-managed ClickHouse --------------------------------------
+  clickhouse:
+    cluster: replicated                             # CHI cluster name; matches ON CLUSTER value
+    database: observability                         # CHI default database
+    shards: 3
+    replicas: 1
+    storage:
+      storageClass: ""                              # "" => altinity default SC
+      size: 200Gi
+      # hostPath: /cpaas/data/clickhouse            # set only for local-PV mode
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "4"
+        memory: 16Gi
+    nodeSelector:
+      node-role.kubernetes.io/infra: "true"
+    tolerations:
+      - key: node-role.kubernetes.io/infra
+        operator: Exists
+        effect: NoSchedule
+    # authSecretRef, keeperHost, keeperPort default to the platform values
+    # (clickhouse-basic-auth, cpaas-clickhouse-keeper, 9181). Override only
+    # when the SRE has moved these to custom names.
+    keeperHost: cpaas-clickhouse-keeper
+    keeperPort: 9181
+
+    # Hot retention (days). 0 = never expire.
+    ttl:
+      audit: 30
+      event: 7
+      logPlatform: 7
+      logWorkload: 7
+      logKubernetes: 7
+      logSystem: 7
+      meter: 30
+
+    # Hot-cold tiered storage. IMMUTABLE after install.
+    tieredPolicy:
+      enabled: false
+      storagePolicyName: s3_tiered
+      coldVolumeName: cold
+    # coldTTL:
+    #   audit: 90
+    #   event: 30
+    #   logPlatform: 30
+    #   logWorkload: 30
+    #   logKubernetes: 30
+    #   logSystem: 30
+    #   meter: 90
+
+    # S3 backing disk secrets. IMMUTABLE after install.
+    # s3DataSecretRef:
+    #   name: clickhouse-s3-data
+    # s3ColdSecretRef:
+    #   name: clickhouse-s3-cold
+
+  # --- aggregate-vector and razor --------------------------------------
+  # Same fields as §6; omitted here to keep the example short.
+  aggregateVector:
+    replicas: 3
+    resources:
+      limits:   {cpu: "2", memory: 4Gi}
+      requests: {cpu: 500m, memory: 1Gi}
+  razor:
+    replicas: 2
+    resources:
+      limits:   {cpu: "4", memory: 2Gi}
+      requests: {cpu: "1", memory: 512Mi}
+```
+
+## 8. Apply and verify
+
+After you save the resource:
+
+```bash
+kubectl get platformlogforward platform-default -w
+```
+
+The `Ready` column should stay `True`. `log-storage-operator` renders the new Vector configuration into the `aggregate-vector-config` ConfigMap in `cpaas-system` and rolls the `aggregate-vector` and `razor` Deployments.
+
+Verify the new values landed in Vector's configuration:
+
+```bash
+kubectl -n cpaas-system get cm aggregate-vector-config \
+  -o jsonpath='{.data.vector\.toml}' | grep -A 4 '\[sinks'
+```
+
+Verify the new replicas / resources on the Deployments:
+
+```bash
+kubectl -n cpaas-system get deploy aggregate-vector razor \
+  -o custom-columns='NAME:.metadata.name,REPLICAS:.spec.replicas,CPU:.spec.template.spec.containers[0].resources.limits.cpu,MEM:.spec.template.spec.containers[0].resources.limits.memory'
+```
+
+If a knob you set does not appear, check the field name and the PLF status conditions for a validation error:
+
+```bash
+kubectl get platformlogforward platform-default \
+  -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
+```
+
+## Related topics
+
+- [Installation](../install/index.mdx) — PLF creation flow and the connection Secret shapes.
+- [Log Component Capacity Planning](../architecture/capacity_planning.mdx) — per-profile sizing numbers that the tier table above matches.
+- [How to Place the Logging Workloads on Infra Nodes](./infra_nodes.mdx) — nodeSelector / tolerations for platform-component placement.
+- [How to Override the aggregate-vector Configuration](./vector-cm-override.mdx) — Vector CM escape hatch when the CR does not expose the field you need.
+- [How to Use S3 Storage with ClickHouse](./clickhouse-s3-storage.mdx) — S3 secret shape and tiered-policy walkthrough.
+- [How to Set Platform-Default Log Retention](./platform-default-log-retention.mdx) and [How to Set the Retention Time of Cold Data for a Project](./project-cold-data-retention.mdx) — retention-specific walkthroughs.
