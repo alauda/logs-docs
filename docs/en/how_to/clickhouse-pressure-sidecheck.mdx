@@ -1,0 +1,271 @@
+---
+weight: 75
+---
+
+# How to Judge Whether an External ClickHouse Is Under Pressure, Without Logging Into It
+
+Use this page when a customer reports slow log queries, delayed events, or suspects ClickHouse is overloaded, but the ACP SRE cannot directly connect to the customer's ClickHouse cluster (common with managed CH, DBaaS, or air-gapped customer environments). Every signal below comes from the ACP side (`cpaas-system` and the Kafka cluster) — none require ClickHouse admin access.
+
+The core principle: when ClickHouse is overloaded, back-pressure propagates **upstream** before anyone notices slow queries. Kafka consumer lag, `aggregate-vector` retry rate, and the HTTP response time from any pod probing the CH LB all move **earlier and more sharply** than query-side symptoms. Chase the signals in this order.
+
+:::tip Scope
+This page covers the "external ClickHouse behind an LB" case — the customer owns ClickHouse and exposes only a VIP (`http://<ch-host>:8123`). For an in-cluster ClickHouse built by our quickstart, `clickhouse-client` from inside the ACP cluster works directly and this page is unnecessary. For deeper pipeline-wide diagnosis (nevermore / Kafka / aggvec / razor layer-by-layer), start from [How to Diagnose the Logging Pipeline On Site](./pipeline-diagnosis.mdx).
+:::
+
+## 0. Prerequisites — the four things you need
+
+Collect these once at the start; every section below assumes they're in your shell as variables.
+
+```bash
+NS=cpaas-system
+
+# ClickHouse LB endpoint, user and password — from the secret the operator uses
+CH_URL=$(kubectl -n $NS get secret platform-default-ch-conn -o jsonpath='{.data.endpoint}' | base64 -d)
+CH_USER=$(kubectl -n $NS get secret platform-default-ch-conn -o jsonpath='{.data.username}' | base64 -d)
+CH_PW=$(kubectl -n $NS get secret platform-default-ch-conn -o jsonpath='{.data.password}' | base64 -d)
+
+# Kafka cluster + namespace (from your RdsKafka name; `cpaas-kafka` on the default install)
+KAFKA_POD=$(kubectl -n $NS get pod -l strimzi.io/kind=Kafka,strimzi.io/name=cpaas-kafka -o name | head -1)
+
+# A probe pod — any pod on the data plane with curl works; alauda-alb2-controller is a reliable pick
+PROBE_POD=$(kubectl -n $NS get pod -l alb2.cpaas.io/name -o name | head -1)
+```
+
+If any of these commands return empty, the environment is not the standard shape; cross-check namespaces and labels before continuing.
+
+## 1. Kafka consumer lag — the single most useful signal
+
+When ClickHouse slows down, `aggregate-vector` can't drain Kafka fast enough. Lag on `ALAUDA_LOG_TOPIC`, `ALAUDA_EVENT_TOPIC` and `ALAUDA_AUDIT_TOPIC` grows **immediately**, before anyone notices a slow query. The Kafka side is objective — it keeps working even if CH is unreachable, so this reading is trustworthy.
+
+```bash
+kubectl -n $NS exec $KAFKA_POD -c kafka -- \
+  bin/kafka-consumer-groups.sh \
+    --bootstrap-server localhost:9092 \
+    --describe \
+    --group platform-logging
+```
+
+Sample output interpretation:
+
+```
+GROUP             TOPIC                PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG      CONSUMER-ID    HOST  ...
+platform-logging  ALAUDA_LOG_TOPIC     0          1800000         1803000         3000     aggvec-xyz     ...
+platform-logging  ALAUDA_LOG_TOPIC     1          1801000         1899000         98000    aggvec-xyz     ...
+platform-logging  ALAUDA_EVENT_TOPIC   0          120000          980000          860000   aggvec-xyz     ...
+```
+
+Read it as:
+
+| What you see | What it means |
+| --- | --- |
+| `LAG` steady and small (hundreds / low thousands) | ClickHouse is keeping up. |
+| `LAG` under 10 000 per partition | Minor hiccups — transient CH slowness, auto-recovers. |
+| `LAG` 10 000 – 100 000 per partition and **growing** | ClickHouse under real pressure. Investigate. |
+| `LAG` > 100 000 per partition | ClickHouse severely struggling or stuck. |
+| `LAG` across **all** partitions grows together | Points downstream — ClickHouse is the bottleneck. |
+| `LAG` grows on **one** partition only | Imbalanced workload (hot key on that partition), not CH pressure. |
+| `CONSUMER-ID = -` | No consumer attached — `aggregate-vector` is down, not a CH problem. |
+
+Watch the **trend** rather than a single point. Run twice 60 seconds apart and estimate the per-second shortfall:
+
+```bash
+for i in 1 2; do
+  kubectl -n $NS exec $KAFKA_POD -c kafka -- \
+    bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group platform-logging 2>/dev/null \
+    | awk 'NR>1 && $6 ~ /^[0-9]+$/ {sum+=$6} END {print strftime("%H:%M:%S"), "total_lag=" sum}'
+  sleep 60
+done
+```
+
+**Total lag grew by 1 000 000 in one minute ≈ 17 000 events/second not making it through.** Compare to the configured ingest rate (`PlatformLogForward.spec.externalStorage.clickhouseBatchMaxEvents` × write frequency) — if the gap persists, size the storage cluster or tune the knobs; see [How to Tune PLF](./plf-tuning.mdx).
+
+## 2. `aggregate-vector` resource usage and log tail
+
+:::warning Prometheus `/metrics` is NOT exposed in the shipped `aggregate-vector` image
+
+The current `aggregate-vector` image (Vector 0.55.0, Alauda build) binds `:8686` as a **gRPC API server**, not the upstream Vector HTTP/GraphQL API, and the operator-rendered `vector.toml` does not configure a `[sources.internal_metrics]` + `[sinks.prometheus_exporter]` pair. As a result:
+
+- `curl pod-ip:8686/metrics` returns `200 OK` with an empty body (gRPC server stub)
+- `curl pod-ip:9598/metrics` returns connection refused (port declared on the pod spec but nothing listens)
+- `POST pod-ip:8686/graphql` returns `content-type: application/grpc`, `grpc-status: 12 UNIMPLEMENTED`
+
+Verified on a 4.4 external-CH environment on 2026-12-03. Treat the `:8686`/`:9598` metrics endpoint as **unavailable** until the operator ships a build that includes the Prometheus exporter sink by default. Until then, use the two paths below.
+:::
+
+### 2.1 `kubectl top pod` — the reliable CPU / memory signal
+
+```bash
+kubectl -n $NS top pod -l app.kubernetes.io/name=aggregate-vector
+```
+
+Sample healthy output on a lightly loaded env:
+
+```
+NAME                                CPU(cores)   MEMORY(bytes)
+aggregate-vector-6965b776cb-w9pnv   837m         359Mi
+```
+
+Read it as:
+
+| Pattern | Interpretation |
+| --- | --- |
+| CPU near `spec.resources.limits.cpu` for minutes at a time | Vector is CPU-bound on the sink retry loop. ClickHouse is making it retry hot, which is a strong pressure signal. |
+| Memory climbing to limits over time | Buffer filling because the sink can't drain. Classic back-pressure from CH. |
+| CPU idle but Kafka lag growing | aggvec is blocked on CH responses — pressure confirmed, aggvec itself is healthy. |
+
+Compare against the PLF-declared resources with `kubectl describe pod` to size the saturation rather than guessing from absolute numbers.
+
+### 2.2 Log tail — the actual retry / error / discard signal
+
+The log is the authoritative source for what the sink is doing, and it works without any metrics scraping.
+
+```bash
+kubectl -n $NS logs -l app.kubernetes.io/name=aggregate-vector --tail=400 -c vector \
+  | grep -iE 'clickhouse.*(retry|error|timeout|5\d\d|429)|too many simultaneous queries|events.*discard|buffer filled' \
+  | tail -30
+```
+
+Typical lines that confirm CH pressure:
+
+```
+retrying after error: Server returned error: Code 253. ... Too many simultaneous queries. ...
+request failed: ... clickhouse endpoint returned HTTP 503 Service Unavailable
+request timed out: ... elapsed 30.0s
+buffer filled up, applying overflow behavior: DropOldest
+```
+
+Count the frequency over the last 5 – 15 minutes (`grep -c ... | tail`) and compare against a baseline window. A sudden shift from ~0 retries/minute to dozens is the actual pressure arrival.
+
+### 2.3 If you really need Prometheus metrics — escape-hatch route
+
+If a customer needs continuous Prometheus scraping, the user-managed ConfigMap annotation (`log.alauda.io/user-managed=true`) lets the SRE take over the vector ConfigMap and append:
+
+```toml
+[sources.internal_metrics]
+type = "internal_metrics"
+scrape_interval_secs = 15
+
+[sinks.prom_exporter]
+type = "prometheus_exporter"
+inputs = ["internal_metrics"]
+address = "0.0.0.0:9598"
+```
+
+After restart, `curl pod-ip:9598/metrics` returns the full Vector metric set documented at [vector.dev/docs/reference/components/sinks/prometheus_exporter](https://vector.dev/docs/reference/components/sinks/prometheus_exporter/). Metrics worth scraping for CH pressure:
+
+- `vector_component_errors_total{component_kind="sink",error_type=...}`
+- `vector_component_discarded_events_total`
+- `vector_buffer_byte_size` and `vector_buffer_events`
+- `vector_component_sent_events_total` / `vector_utilization`
+
+Trade-off: the ConfigMap is no longer operator-managed, so the SRE owns merge conflicts on every upgrade. Only recommend this for long-lived environments where the on-site team is committed to maintaining the override.
+
+## 3. Probe the ClickHouse LB directly from a pod
+
+The ACP pod network reaches the ClickHouse LB on `:8123` (the same path `aggregate-vector` uses). A lightweight `SELECT 1` is enough to measure response time without authenticating against any real table.
+
+```bash
+# 10 quick samples
+for i in $(seq 1 10); do
+  kubectl -n $NS exec $PROBE_POD -- curl -sk -u "$CH_USER:$CH_PW" \
+    -o /dev/null \
+    -w "attempt=%{http_code} connect=%{time_connect}s total=%{time_total}s\n" \
+    --max-time 10 \
+    "$CH_URL/?query=SELECT%201"
+done
+```
+
+Reading the output:
+
+| `http_code` and `total` | Judgement |
+| --- | --- |
+| `200` and under 50 ms | Idle ClickHouse. |
+| `200` and 50 – 500 ms | Working, some load, still well within budget. |
+| `200` and 500 ms – 2 s | Sustained pressure. Retry queue is backing up on the server side; UI queries will visibly lag. |
+| `503` / `504` | CH has rejected the request — connection pool full or `max_concurrent_queries` tripped. |
+| timeout (`total` near `--max-time`) | CH or the LB-to-backend path is stuck. |
+
+For a sharper reading, sample once per second for a minute and look at the shape of the latency distribution:
+
+```bash
+for i in $(seq 1 60); do
+  kubectl -n $NS exec $PROBE_POD -- curl -sk -u "$CH_USER:$CH_PW" \
+    -o /dev/null -w "$(date +%H:%M:%S) http=%{http_code} t=%{time_total}s\n" \
+    --max-time 10 "$CH_URL/?query=SELECT%201"
+  sleep 1
+done
+```
+
+A flat line near 10 – 50 ms with the occasional spike is normal — ClickHouse backgrounds merges and the odd query bumps latency briefly. A rising floor, or growing fraction of requests above 1 s, is the actual pressure signature.
+
+## 4. `razor-api` log and metrics — read-side load
+
+Write pressure and read pressure share the same CH resources. When ingest is backing up, dashboards and the UI log search slow down too. `razor-api` is the component the UI calls into — its own log and metrics are a view into how CH treats real user queries.
+
+```bash
+# Slow or failed queries in the recent log
+kubectl -n $NS logs -l service_name=razor-api --tail=400 \
+  | grep -iE 'query.*(ms|slow|deadline|timeout)|clickhouse.*error|5\d\d' \
+  | tail -20
+
+# Metrics (port 8080 is the common default)
+RA=$(kubectl -n $NS get pod -l service_name=razor-api -o name | head -1)
+kubectl -n $NS port-forward $RA 8888:8080 >/dev/null 2>&1 &
+PF=$!
+sleep 2
+curl -s http://localhost:8888/metrics | grep -iE 'query|clickhouse|duration_seconds|request_duration_bucket|errors_total' | head -30
+kill $PF 2>/dev/null
+```
+
+What to look for:
+
+| Pattern | Interpretation |
+| --- | --- |
+| `context deadline exceeded` repeated | Razor's own 30 – 60 s query timeout is tripping. CH either hung on this query or pool-queued it past the deadline. |
+| 5xx rate rising vs 24 h baseline | CH is returning 5xx to razor too, not just aggvec — load is cluster-wide, not ingest-specific. |
+| `request_duration_seconds` p95/p99 rising | Server-side query time growing; CH's merge queue probably chewing CPU. |
+
+## 5. Rule out "it's actually upstream" — check Kafka produce rate
+
+If Kafka lag is growing because events are being produced faster than normal (traffic spike), that's not CH pressure — it's a workload change. Verify by diffing topic end-offsets:
+
+```bash
+for i in 1 2; do
+  kubectl -n $NS exec $KAFKA_POD -c kafka -- \
+    bin/kafka-run-class.sh kafka.tools.GetOffsetShell \
+      --broker-list localhost:9092 \
+      --topic ALAUDA_LOG_TOPIC 2>/dev/null \
+    | awk -F: -v ts=$(date +%s) '{sum+=$3} END {print ts, sum}'
+  sleep 60
+done
+```
+
+Produce rate ≈ `(second_sum − first_sum) / 60` events per second per topic. If the current rate is much higher than historical baseline, a **collector-side spike** is driving the lag; CH itself might still be healthy. Share the number with the team that owns the noisy workload.
+
+## 6. One-page triage flow
+
+Put the readings together in order of decisiveness:
+
+1. **Kafka LAG grows across every partition and total lag crosses 1 M** → 90% probability of downstream (CH or aggvec drain) problem.
+2. **`aggregate-vector` logs show `clickhouse.*retry` / `503` / `429` / `timeout` in the last 15 min** → confirmed CH is pushing back.
+3. **Probe from pod: `SELECT 1` averages > 1 s or returns 503 / 504 / timeout** → independently verified CH pressure.
+4. **`razor-api` logs show `context deadline exceeded`** → CH is affecting the read side too; impact is cluster-wide, not just ingest.
+
+Three of the four lining up is enough to call "ClickHouse is at or past its pressure limit" with confidence, without ever logging into the ClickHouse cluster.
+
+## 7. What to tell the customer when you've confirmed CH pressure
+
+| Finding | Message |
+| --- | --- |
+| Kafka lag persistently > 1 M and aggvec retrying 5xx | ClickHouse cannot keep up with the current ingest rate. Either throttle ingest ([PLF tuning](./plf-tuning.mdx) — lower `clickhouseBatchMaxEvents` / raise `clickhouseBatchTimeoutSecs` / enable `bufferWhenFull: drop_newest`), scale the CH cluster, or both. |
+| Probe latency > 1 s but no lag | Query load dominates; dashboards / UI log search is likely driving it. Reduce query concurrency or raise the CH query thread pool. |
+| 503 / 429 bursts | CH has hit its `max_concurrent_queries` or `max_memory_usage_for_user`. Ask the CH DBA to lift those. |
+| Every partition stuck but only one shard (CH side) | Rebalance or repair the degraded CH shard; aggvec is treating the cluster as a single endpoint but one replica is dragging the whole LB. |
+
+For every path, the handover artefact is the sample numbers from sections 1 – 4 — raw latency distributions, lag trend, retry log tail. Attach them to the ticket so the DBA has forensic evidence rather than a "logs feel slow" report.
+
+## Related topics
+
+- [How to Diagnose the Logging Pipeline On Site](./pipeline-diagnosis.mdx) — broader field-diagnosis playbook
+- [How to Tune `PlatformLogForward`](./plf-tuning.mdx) — the knobs to pull after confirming pressure
+- [How to Recover a Split-Brain `migration_versions_new`](./clickhouse-migration-table-recover.mdx) — a specific recovery that masquerades as a pressure issue
