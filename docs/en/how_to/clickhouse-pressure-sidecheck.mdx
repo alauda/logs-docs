@@ -79,71 +79,49 @@ done
 
 **Total lag grew by 1 000 000 in one minute ≈ 17 000 events/second not making it through.** Compare to the configured ingest rate (`PlatformLogForward.spec.externalStorage.clickhouseBatchMaxEvents` × write frequency) — if the gap persists, size the storage cluster or tune the knobs; see [How to Tune PLF](./plf-tuning.mdx).
 
-## 2. `aggregate-vector` metrics — the most precise signal
+## 2. `aggregate-vector` resource usage and log tail
 
-Vector exposes a Prometheus endpoint on `:8686/metrics` with sink-level retry, discard, buffer-size and latency counters. Nothing on this endpoint depends on ClickHouse being reachable from your workstation.
+:::warning Prometheus `/metrics` is NOT exposed in the shipped `aggregate-vector` image
 
-```bash
-AGG_POD=$(kubectl -n $NS get pod -l app.kubernetes.io/name=aggregate-vector -o name | head -1)
+The current `aggregate-vector` image (Vector 0.55.0, Alauda build) binds `:8686` as a **gRPC API server**, not the upstream Vector HTTP/GraphQL API, and the operator-rendered `vector.toml` does not configure a `[sources.internal_metrics]` + `[sinks.prometheus_exporter]` pair. As a result:
 
-# Port-forward once, then curl
-kubectl -n $NS port-forward $AGG_POD 8686:8686 >/dev/null 2>&1 &
-PF=$!
-sleep 2
+- `curl pod-ip:8686/metrics` returns `200 OK` with an empty body (gRPC server stub)
+- `curl pod-ip:9598/metrics` returns connection refused (port declared on the pod spec but nothing listens)
+- `POST pod-ip:8686/graphql` returns `content-type: application/grpc`, `grpc-status: 12 UNIMPLEMENTED`
 
-curl -s http://localhost:8686/metrics > /tmp/vector-metrics.txt
-kill $PF 2>/dev/null
-```
+Verified on a 4.4 external-CH environment on 2026-12-03. Treat the `:8686`/`:9598` metrics endpoint as **unavailable** until the operator ships a build that includes the Prometheus exporter sink by default. Until then, use the two paths below.
+:::
 
-Then read the four most load-bearing metric families:
-
-### 2.1 Sink errors — did any ClickHouse request fail?
+### 2.1 `kubectl top pod` — the reliable CPU / memory signal
 
 ```bash
-grep -E 'component_errors_total\{.*component_kind="sink".*(clickhouse|event|audit|log_)' /tmp/vector-metrics.txt
+kubectl -n $NS top pod -l app.kubernetes.io/name=aggregate-vector
 ```
 
-Baseline: tiny or zero. Growing counters point at CH returning errors. Cross-reference `error_type`:
+Sample healthy output on a lightly loaded env:
 
-| `error_type` | Likely cause |
+```
+NAME                                CPU(cores)   MEMORY(bytes)
+aggregate-vector-6965b776cb-w9pnv   837m         359Mi
+```
+
+Read it as:
+
+| Pattern | Interpretation |
 | --- | --- |
-| `request_failed` with `5xx` | ClickHouse unhappy — overload / query-pool exhaustion / shard offline |
-| `request_failed` with `429` | `max_concurrent_queries` tripped on CH |
-| `request_failed` with `timeout` | CH or the LB path is stuck |
-| `encoder_failed` | Schema mismatch (not pressure — check recent migrations) |
+| CPU near `spec.resources.limits.cpu` for minutes at a time | Vector is CPU-bound on the sink retry loop. ClickHouse is making it retry hot, which is a strong pressure signal. |
+| Memory climbing to limits over time | Buffer filling because the sink can't drain. Classic back-pressure from CH. |
+| CPU idle but Kafka lag growing | aggvec is blocked on CH responses — pressure confirmed, aggvec itself is healthy. |
 
-### 2.2 Dropped events — did the pipeline give up?
+Compare against the PLF-declared resources with `kubectl describe pod` to size the saturation rather than guessing from absolute numbers.
 
-```bash
-grep -E 'component_discarded_events_total\{.*(clickhouse|event|audit|log_)' /tmp/vector-metrics.txt
-```
+### 2.2 Log tail — the actual retry / error / discard signal
 
-Any non-zero value is already data loss. The reasons tell you whether the drop is from retry exhaustion or buffer overflow — both mean upstream pressure is beyond what the configured `retryAttempts` / `bufferMaxEvents` can absorb.
-
-### 2.3 Buffer fill — is the sink pipeline backed up?
-
-```bash
-grep -E 'buffer_(byte_size|events)\{.*component_id="sinks\.' /tmp/vector-metrics.txt
-```
-
-Compare the current value against the capacity shown by nearby `_capacity` or `_max_*` metrics. A sink buffer sitting at > 80% capacity for minutes at a time means CH acknowledges new writes slower than Kafka is handing them in — classic CH under-capacity symptom.
-
-### 2.4 Sent-event latency — how long does one batch take?
-
-```bash
-grep -E 'component_sent_events_total\{.*clickhouse' /tmp/vector-metrics.txt
-grep -E 'request_duration_seconds' /tmp/vector-metrics.txt | head -20
-```
-
-`request_duration_seconds` on the sink side includes the full HTTP round-trip to CH and CH's own ingest time. On a healthy stack this stays single-digit milliseconds. **p99 above a second is a strong pressure signal**, even if no errors are visible yet.
-
-### 2.5 Shortcut — tail the log for human-readable retry lines
-
-Not every environment has metrics scraping set up. The log is the next-best thing:
+The log is the authoritative source for what the sink is doing, and it works without any metrics scraping.
 
 ```bash
 kubectl -n $NS logs -l app.kubernetes.io/name=aggregate-vector --tail=400 -c vector \
-  | grep -iE 'clickhouse.*(retry|error|timeout|5\d\d|429)|too many simultaneous queries|events.*discard' \
+  | grep -iE 'clickhouse.*(retry|error|timeout|5\d\d|429)|too many simultaneous queries|events.*discard|buffer filled' \
   | tail -30
 ```
 
@@ -155,6 +133,32 @@ request failed: ... clickhouse endpoint returned HTTP 503 Service Unavailable
 request timed out: ... elapsed 30.0s
 buffer filled up, applying overflow behavior: DropOldest
 ```
+
+Count the frequency over the last 5 – 15 minutes (`grep -c ... | tail`) and compare against a baseline window. A sudden shift from ~0 retries/minute to dozens is the actual pressure arrival.
+
+### 2.3 If you really need Prometheus metrics — escape-hatch route
+
+If a customer needs continuous Prometheus scraping, the user-managed ConfigMap annotation (`log.alauda.io/user-managed=true`) lets the SRE take over the vector ConfigMap and append:
+
+```toml
+[sources.internal_metrics]
+type = "internal_metrics"
+scrape_interval_secs = 15
+
+[sinks.prom_exporter]
+type = "prometheus_exporter"
+inputs = ["internal_metrics"]
+address = "0.0.0.0:9598"
+```
+
+After restart, `curl pod-ip:9598/metrics` returns the full Vector metric set documented at [vector.dev/docs/reference/components/sinks/prometheus_exporter](https://vector.dev/docs/reference/components/sinks/prometheus_exporter/). Metrics worth scraping for CH pressure:
+
+- `vector_component_errors_total{component_kind="sink",error_type=...}`
+- `vector_component_discarded_events_total`
+- `vector_buffer_byte_size` and `vector_buffer_events`
+- `vector_component_sent_events_total` / `vector_utilization`
+
+Trade-off: the ConfigMap is no longer operator-managed, so the SRE owns merge conflicts on every upgrade. Only recommend this for long-lived environments where the on-site team is committed to maintaining the override.
 
 ## 3. Probe the ClickHouse LB directly from a pod
 
