@@ -78,16 +78,43 @@ Operator-side mitigation (converting `.timestamp` to `RFC3339` ns string for the
 
 ACP logging uses a single user to drive both schema migrations and runtime writes/queries. **This user must be `admin`.** The quickstart install flow (`chart/files/ck-external/install.sh`) hard-codes it to `admin`; the manual flow in [Manual Install via kubectl — External ClickHouse Backend](../install/manual-install-external-clickhouse.mdx) sets the same value in the connection Secret. Non-admin users have repeatedly hit `CREATE TABLE` or `MATERIALIZED VIEW` permission failures on schema migrations, so every SRE runbook assumes admin.
 
-**Recommended grants** (database-scoped admin on `observability`):
+**Recommended grants** (database-scoped admin on `observability`, plus three cross-database reads razor issues on every startup):
 
 ```sql
 CREATE USER 'admin' IDENTIFIED WITH sha256_password BY '<password>' ON CLUSTER 'replicated';
+
+-- Covers data-plane reads and writes razor + schema-migrations issue on the
+-- observability database.
 GRANT ALL ON observability.* TO 'admin' ON CLUSTER 'replicated';
+
+-- razor store_cleaner flushes DNS before long-running TTL ops.
 GRANT SYSTEM DROP DNS CACHE ON *.* TO 'admin';
+
+-- razor startup self-check reads three system virtual tables on every pod
+-- boot and on every CH-node iteration. Omit these and razor crashloops with
+-- ACCESS_DENIED before it even gets to migration bookkeeping — this is
+-- the most common "manual install doesn't quite work" symptom.
+GRANT SELECT ON system.zookeeper TO 'admin' ON CLUSTER 'replicated';   -- for keeperQuery (razor ready() check)
+GRANT SELECT ON system.clusters  TO 'admin' ON CLUSTER 'replicated';   -- for clusterQuery (razor shard/replica discovery)
+GRANT SELECT ON system.macros    TO 'admin' ON CLUSTER 'replicated';   -- for macro resolution verification
 ```
 
-- `GRANT ALL ON observability.*` covers `SELECT`, `INSERT`, `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `TRUNCATE`, `CREATE MATERIALIZED VIEW`, and `DROP VIEW` — everything `schema-migrations` and `razor` need, scoped to the `observability` database.
+- `GRANT ALL ON observability.*` covers `SELECT`, `INSERT`, `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `TRUNCATE`, `CREATE MATERIALIZED VIEW`, and `DROP VIEW` — everything `schema-migrations` and `razor` need, scoped to the `observability` database. It does **not** extend to `system.*`, which is why the three `SELECT ON system.<...>` grants above are needed separately.
 - `SYSTEM DROP DNS CACHE` is required by the `razor` store cleaner; without it, DNS cache flushes during long-running TTL operations fail with `ACCESS_DENIED`.
+- `SELECT ON system.zookeeper` is the most commonly missed grant on hand-rolled CH installs. razor's `ready()` probe runs `SELECT * FROM system.zookeeper WHERE path IN ('/', '/clickhouse')` on every initialize iteration; without it the pod logs `Clickhouse is not ready, wait 10s` indefinitely even when Keeper is healthy.
+
+:::warning Verify the grants actually took
+After the DBA runs the DDL above, ask them to log in **as the `admin` user** (not as default) and run each razor startup query manually. Running these as `default` confirms nothing — they must succeed under the exact user and password that `platform-default-ch-conn` carries:
+
+```sql
+SELECT count() FROM system.zookeeper WHERE path IN ('/', '/clickhouse');
+SELECT count() FROM system.clusters WHERE cluster = '<CH_CLUSTER>';
+SELECT count() FROM system.macros;
+SELECT 1;
+```
+
+Any `Code: 497 ACCESS_DENIED` here means razor will hit the same error on every pod boot. Fix the grant before applying the PLF.
+:::
 
 If your security policy forbids `GRANT ALL`, substitute the explicit grant list from the ecosystem team's SRE guide (link in §5).
 

@@ -128,13 +128,29 @@ From query 2: `CH_SHARDS` = count of distinct `shard_num`; `CH_REPLICAS` = count
 
 ### 0.3 ACP-side cross-checks
 
-After the DBA signs off, verify the remaining three items from the ACP side.
+After the DBA signs off, verify the remaining four items from the ACP side.
 
 | # | Requirement | Verification |
 | --- | --- | --- |
 | 1 | CH user is **`admin`** with required privileges | See [external-clickhouse.mdx §2](../how_to/external-clickhouse.mdx#2-user-and-permissions); must include `CREATE DATABASE`. Use a different user only if you are prepared to debug CREATE TABLE / MATERIALIZED VIEW permission failures on every schema migration. |
 | 2 | Network reachability | `wget -qO- http://<ch-host>:8123/ping` from a `cpaas-system` pod returns `Ok.` (platform alpine ships `wget` but not `curl`). |
 | 3 | Endpoint scheme + port | HTTP `:8123` or HTTPS `:8443` (public-CA only in v4.4) |
+| 4 | **razor startup queries run under the admin user** | Log in to the customer CH **as the admin user from §3.1** and confirm these four queries all return without `Code: 497 ACCESS_DENIED`. If any one fails, go back to [external-clickhouse.mdx §2](../how_to/external-clickhouse.mdx#2-user-and-permissions) and apply the three `GRANT SELECT ON system.<…>` grants — the standard `GRANT ALL ON observability.*` does **not** cover `system.*`. |
+
+Verification queries for row 4 (run as the admin user, not as default):
+
+```sql
+-- razor ready() check — the single most common missing grant.
+SELECT count() FROM system.zookeeper WHERE path IN ('/', '/clickhouse');
+-- razor shard/replica discovery.
+SELECT count() FROM system.clusters WHERE cluster = 'replicated';   -- use your CH_CLUSTER value
+-- Macro resolution (schema-migrations Job prerequisite).
+SELECT count() FROM system.macros;
+-- Trivial smoke.
+SELECT 1;
+```
+
+Any `Code: 497 ACCESS_DENIED` means `razor` will crashloop on every pod startup once PLF is applied — fix the grant first.
 
 ### 0.4 Collect the variables you will plug into the YAMLs below
 
@@ -630,6 +646,18 @@ kubectl -n cpaas-system delete pvc -l strimzi.io/cluster=cpaas-kafka
 ```
 
 ## 8. Troubleshooting
+
+### razor crashloops with `Code: 497 ACCESS_DENIED` on `system.zookeeper` / `system.clusters`
+
+Section 0.3 row 4 was skipped and the admin user has no `SELECT ON system.<…>` grants. razor's `ready()` probe fails on every pod boot. Ask the customer DBA to apply the three `GRANT SELECT ON system.<…>` statements from [external-clickhouse.mdx §2](../how_to/external-clickhouse.mdx#2-user-and-permissions), re-verify with the four queries in §0.3, then delete the current razor pods (`kubectl -n cpaas-system delete pod -l app.kubernetes.io/name=razor`) so the next boot picks up the grants. The PLF itself does not need to be re-applied.
+
+### razor crashloops with "`Try to do recover from dirty`" / `TABLE_ALREADY_EXISTS` / `Table observability.migration_versions_new doesn't exist`
+
+Multi-node external CH + round-robin LB without session affinity: razor's bookkeeping table `migration_versions_new` is per-node `MergeTree` by design, and each iteration of razor's init loop lands on a different backend node. On the first install of a fresh env, this normally completes as a cascade of no-op idempotent migrations (every SQL is `CREATE … IF NOT EXISTS` / `ALTER … IF [NOT] EXISTS`), but if even one Keeper DDL hiccup during the first boot flips one node into a `dirty=1` state, razor's self-recovery (`DROP` the local bookkeeping table, crash, retry on the next node) cascades into permanent crashloop.
+
+The operator's `schema-migrations` Job has already built the real log tables correctly — the recovery is purely to re-seed razor's bookkeeping so razor's `cm.Up()` short-circuits as `ErrNoChange` and lets the pod come up.
+
+See [How to Recover a Split-Brain `migration_versions_new` on External Multi-Node ClickHouse](../how_to/clickhouse-migration-table-recover.mdx) for the step-by-step runbook. Short version: scale razor to 0, `TRUNCATE` + `INSERT (12, 0, 1)` into `observability.migration_versions_new` on every backend node independently, scale razor back up.
 
 ### PLF stays `Ready=False` with razor logging `Database observability does not exist`
 
