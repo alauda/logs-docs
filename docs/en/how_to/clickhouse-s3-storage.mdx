@@ -24,9 +24,83 @@ Confirm the target storage cluster:
 
 You also need the S3 credentials and, if the endpoint uses HTTPS with a private CA, the CA certificate.
 
+## Prerequisite — ClickHouse side storage policy
+
+The customer DBA owns the ClickHouse cluster (via `ClickHouseInstallation`). Before anything on the ACP side can work, the CH cluster must have an **S3 disk**, a **storage policy** named to match `spec.clickhouse.tieredPolicy.storagePolicyName`, and a **cold volume** named to match `spec.clickhouse.tieredPolicy.coldVolumeName`. The names in `storage_configuration.xml` on CH **must equal** the names you later put in the PLF — otherwise `CREATE TABLE … SETTINGS storage_policy='…'` and `ALTER TABLE … MODIFY TTL … TO VOLUME '…'` fail at the CH side and the Operator Job will not converge.
+
+A minimal workable configuration, aligned with the PLF defaults (`storagePolicyName: s3_tiered`, `coldVolumeName: cold`):
+
+```yaml
+apiVersion: clickhouse.altinity.com/v1
+kind: ClickHouseInstallation
+metadata:
+  name: <ch-cluster-name>
+  namespace: <ch-namespace>
+spec:
+  configuration:
+    files:
+      config.d/storage.xml: |
+        <clickhouse>
+          <storage_configuration>
+            <disks>
+              <s3_disk>
+                <type>s3</type>
+                <endpoint>https://<s3-endpoint>/<bucket-name>/</endpoint>
+                <access_key_id from_env="S3_ACCESS_KEY_ID"/>
+                <secret_access_key from_env="S3_SECRET_ACCESS_KEY"/>
+                <region><region></region>
+                <use_environment_credentials>false</use_environment_credentials>
+              </s3_disk>
+            </disks>
+            <policies>
+              <s3_tiered>                            <!-- matches PLF storagePolicyName -->
+                <volumes>
+                  <hot>
+                    <disk>default</disk>
+                  </hot>
+                  <cold>                             <!-- matches PLF coldVolumeName -->
+                    <disk>s3_disk</disk>
+                  </cold>
+                </volumes>
+                <move_factor>0.2</move_factor>
+              </s3_tiered>
+            </policies>
+          </storage_configuration>
+        </clickhouse>
+    podTemplates:
+    - name: clickhouse
+      spec:
+        containers:
+        - name: clickhouse
+          envFrom:
+          - secretRef:
+              name: ch-s3-credentials             # CH-side Secret with the S3 keys as env vars
+```
+
+Create the companion Secret that supplies the two env vars that `storage.xml` references:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ch-s3-credentials
+  namespace: <ch-namespace>           # the same namespace as the ClickHouseInstallation
+type: Opaque
+stringData:
+  S3_ACCESS_KEY_ID:     "<access-key-id>"
+  S3_SECRET_ACCESS_KEY: "<secret-access-key>"
+```
+
+Notes on this prerequisite:
+
+- **The two sides have two separate Secrets** — one on the CH side (env vars named `S3_*`, feeds `storage.xml`) and one on the ACP side (key/endpoint/bucket, feeds PLF, configured in Step 1 below). Both point at the same S3 bucket. Keep both access keys in sync.
+- **Names in `storage.xml` must match the PLF fields exactly**. Changing `<s3_tiered>` to another tag name (for example `<my_policy>`) means you must also set `spec.clickhouse.tieredPolicy.storagePolicyName: my_policy` in the PLF. Same for the `<cold>` volume tag.
+- **If you change the CH side after the PLF is created**, you cannot change the PLF names to follow — `spec.clickhouse.tieredPolicy` is immutable (see the warning in Step 3). Plan the names before you create the PLF.
+- `<move_factor>` controls when CH proactively moves parts to the next volume; `0.2` means 20% of the hot volume's free space remaining. See the ClickHouse docs for other `<storage_configuration>` knobs (encryption, keep_free_space_bytes, max_data_part_size_bytes, …) that go in the same file.
+
 ## 1. Create the S3 credential Secret
 
-Store the S3 credentials in a Secret in `cpaas-system` on the storage cluster. The Secret name is used by `PlatformLogForward.spec.clickhouse.s3ColdSecretRef` in the next step, and can be any DNS-safe name.
+Store the S3 credentials in a Secret in `cpaas-system` on the storage cluster. The Secret name is used by `PlatformLogForward.spec.clickhouse.s3Cold.secretRef` in Step 3, and can be any DNS-safe name.
 
 ```yaml
 apiVersion: v1
