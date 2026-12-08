@@ -109,34 +109,42 @@ Before you touch anything:
 
 The procedure is:
 
-1. Patch PLF to scale `razor` to 0 (prevents new races while you re-seed).
-2. On every direct per-node CH endpoint, reset the local `migration_versions_new` table to a known "all-done" state.
-3. Patch PLF to scale `razor` back to its original replica count.
-4. Verify.
+1. Pause `log-storage-operator` so it does not revert the next step.
+2. Scale the `razor` Deployment to 0 directly (prevents new races while you re-seed).
+3. On every direct per-node CH endpoint, reset the local `migration_versions_new` table to a known "all-done" state.
+4. Scale `razor` back to its original replica count.
+5. Resume `log-storage-operator`.
+6. Verify.
 
-### 4.1 Save the current razor replica count
-
-```bash
-ORIG_REPLICAS=$(kubectl -n cpaas-system get platformlogforward platform-default \
-  -o jsonpath='{.spec.razor.replicas}')
-: "${ORIG_REPLICAS:=2}"   # PLF default when field is unset
-echo "ORIG_REPLICAS=$ORIG_REPLICAS"
-```
-
-### 4.2 Scale razor to 0 via PLF
+### 4.1 Save the current replica counts
 
 ```bash
-kubectl -n cpaas-system patch platformlogforward platform-default --type merge \
-  -p '{"spec":{"razor":{"replicas":0}}}'
-
-# Wait until no razor pod is left
-kubectl -n cpaas-system wait --for=delete pod -l app.kubernetes.io/name=razor --timeout=120s
+ORIG_RAZOR=$(kubectl -n cpaas-system get deploy razor -o jsonpath='{.spec.replicas}')
+: "${ORIG_RAZOR:=2}"
+ORIG_OP=$(kubectl -n cpaas-system get deploy log-storage-operator-controller-manager \
+  -o jsonpath='{.spec.replicas}')
+: "${ORIG_OP:=2}"
+echo "ORIG_RAZOR=$ORIG_RAZOR  ORIG_OP=$ORIG_OP"
 ```
 
-:::warning Do not `kubectl scale deploy/razor`
-`log-storage-operator` reconciles the razor `Deployment` from `PLF.spec.razor.replicas` on every loop (see `controllers/razor_resources.go` — `replicas := int32Or(owner.Spec.Razor.Replicas, 2)`). A direct `kubectl scale deploy razor --replicas=0` is reverted within seconds. Always drive the replicas through the PLF.
+### 4.2 Pause the operator and scale razor down
 
-Pausing the operator by scaling `log-storage-operator-controller-manager` to 0 would also work but is more invasive (other reconciles — `aggregate-vector`, connection-secret bridging, Keeper service bootstrap fix — also pause), so only use that as a last resort.
+```bash
+# 1) Pause operator so it does not reconcile razor back to 2 the moment you scale it
+kubectl -n cpaas-system scale deploy log-storage-operator-controller-manager --replicas=0
+kubectl -n cpaas-system wait --for=delete pod \
+  -l app.kubernetes.io/name=log-storage-operator --timeout=120s
+
+# 2) Now it is safe to scale razor directly
+kubectl -n cpaas-system scale deploy razor --replicas=0
+kubectl -n cpaas-system wait --for=delete pod \
+  -l app.kubernetes.io/name=razor --timeout=120s
+```
+
+:::warning Why not just patch `PLF.spec.razor.replicas: 0`
+The PLF CRD validates `spec.razor.replicas` with `+kubebuilder:validation:Minimum=1` (`log-storage-operator/api/v1alpha1/platformlogforward_types.go:454` — `RazorSpec.Replicas`). A `kubectl patch plf platform-default -p '{"spec":{"razor":{"replicas":0}}}'` is rejected by the admission webhook with `spec.razor.replicas in body should be greater than or equal to 1`. The operator sources razor's replica count from this same field (`controllers/razor_resources.go:77` — `replicas := int32Or(owner.Spec.Razor.Replicas, 2)`), so with the operator running, a direct `kubectl scale deploy razor --replicas=0` is also reverted within seconds. The procedure above sidesteps both by pausing the operator first.
+
+The side effect of pausing `log-storage-operator` is that the other resources it reconciles — `aggregate-vector`, connection-secret bridging, Keeper service bootstrap fix, schema-migrations Job — are also not reconciled during this window. For a 5-minute seed window that is safe: those resources do not need operator intervention mid-seed as long as SRE does not change PLF or connection Secrets concurrently.
 :::
 
 ### 4.3 Re-seed `migration_versions_new` on every backend node
@@ -197,15 +205,21 @@ done
 
 Expected output: every row is `${N} 0 1`. If any node differs, re-run §4.3 on that node before proceeding.
 
-### 4.5 Scale razor back up
+### 4.5 Scale razor back up and resume the operator
 
 ```bash
-kubectl -n cpaas-system patch platformlogforward platform-default --type merge \
-  -p "{\"spec\":{\"razor\":{\"replicas\": $ORIG_REPLICAS}}}"
-
-# Wait until the desired number of razor pods are Ready
+# 1) Bring razor back to its original replica count
+kubectl -n cpaas-system scale deploy razor --replicas="$ORIG_RAZOR"
 kubectl -n cpaas-system rollout status deploy/razor --timeout=300s
+
+# 2) Resume operator reconcile
+kubectl -n cpaas-system scale deploy log-storage-operator-controller-manager \
+  --replicas="$ORIG_OP"
+kubectl -n cpaas-system rollout status deploy/log-storage-operator-controller-manager \
+  --timeout=180s
 ```
+
+Once both Deployments report Ready, the operator will reconcile razor's spec on its next loop; because `PLF.spec.razor.replicas` is still `$ORIG_RAZOR`, nothing changes and the system is back to its normal shape.
 
 ## 5. Verification
 
