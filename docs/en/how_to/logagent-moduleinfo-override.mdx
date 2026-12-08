@@ -12,11 +12,18 @@ Use this page when `nevermore` (the ACP log-collection DaemonSet) needs configur
 
 ACP's `logagent` component is driven by a `ModuleInfo` CR. **Changing `nevermore`'s `DaemonSet` directly is a dead end** — the reconciliation chain `ModuleInfo → ClusterLogCollect → log-collect-operator → DaemonSet` reverts it. This page shows the single correct place to patch.
 
-:::warning Do NOT use `spec.config.components.tolerations`
+:::warning Two field traps exist — read before patching
 
-The `ModuleInfo` CRD exposes a typed field at `spec.config.components.tolerations` that *looks* like the right place to put tolerations. **It silently strips the `operator` field during chart-value rendering**, so `{operator: Exists}` becomes `{effect: "", key: "", value: ""}` — effectively a no-op toleration. Live-verified on ACP 4.4 (external-CK) 2026-12-08.
+There are **three** places that look like the right spot to put a toleration. **Two of them silently fail.** The one that works is covered in Section 2.
 
-Always use `spec.valuesOverride` (described below) for toleration overrides. The typed `config.components.tolerations` field is retained only for compatibility.
+**Trap 1 — `spec.config.components.tolerations` (typed field)**
+The ModuleInfo CRD exposes a typed field at `spec.config.components.tolerations`. The `ModuleConfig` chart-value template renders each entry into Helm values using only `key`, `value`, and `effect` — **the `operator` field is unconditionally dropped**. Any `{operator: Exists}` catch-all entry becomes `{key: "", value: "", effect: ""}` — a no-op that matches no real taint.
+
+**Trap 2 — `spec.valuesOverride.global.tolerations` (natural Helm-override location)**
+This looks correct: `global` is the chart's top-level key for cross-component values, and `valuesOverride` is documented as free-form Helm overrides. But cluster-transformer's merge order processes `valuesOverride["global"]` **before** the chart's own values template runs, and that template re-renders `global.tolerations` from `spec.config.components.tolerations` using `mergo.WithOverride`. Arrays with `WithOverride` are **replaced in full**, so the chart template's output clobbers whatever was in `valuesOverride.global.tolerations`. **Verified empirically**: `spec.valuesOverride.global.tolerations` has no effect on the rendered CLC (ACP 4.4, 2026-12-08).
+
+**The one that works — chart-name-scoped `valuesOverride`** (Section 2 below). cluster-transformer applies chart-scoped overrides as the **last** merge step, after the template render, so they win.
+
 :::
 
 ## 1. Locate the `logagent` ModuleInfo
@@ -27,83 +34,115 @@ Each cluster that runs the log collector has one `ModuleInfo` for `logagent`.
 # The ModuleInfo is cluster-scoped; the one you care about is usually in the
 # global cluster (or in whichever cluster hosts the log-collect-operator).
 kubectl get moduleinfo -A \
-  -l cpaas.io/module-name=logagent,cpaas.io/cluster-name=global \
-  -o custom-columns=NAME:.metadata.name,VERSION:.spec.version
+  -l cpaas.io/module-name=logagent \
+  -o custom-columns='NAME:.metadata.name,CLUSTER:.metadata.labels.cpaas\.io/cluster-name,VERSION:.spec.version'
 ```
 
-Copy the `NAME` column (it looks like `global-ea06fc35ddbb311bbd810fe692a4abc8`). All patches below target that name.
+Copy the `NAME` column (it looks like `global-ea06fc35ddbb311bbd810fe692a4abc8` or `<clustername>-<hash>`). All patches below target that name.
 
-## 2. The correct patch — `spec.valuesOverride`
-
-`spec.valuesOverride` is a free-form map that **is fed verbatim to Helm** as chart values, overriding the installer-rendered defaults. Any key inside that matches a path in the chart's `values.yaml` takes effect; `operator` and other fields are preserved.
-
-Minimum viable change to tolerate every taint on every node:
+**Sanity check** — confirm the module name label is actually `logagent` (the ModuleInfo name may contain the cluster name, which is misleading):
 
 ```bash
-MINFO=$(kubectl get moduleinfo -A \
-  -l cpaas.io/module-name=logagent,cpaas.io/cluster-name=global \
-  -o jsonpath='{.items[0].metadata.name}')
-
-kubectl patch moduleinfo "$MINFO" --type=merge -p '{
-  "spec": {
-    "valuesOverride": {
-      "global": {
-        "tolerations": [
-          {"operator": "Exists"}
-        ]
-      }
-    }
-  }
-}'
+MINFO=<name-from-above>
+kubectl get moduleinfo "$MINFO" -o jsonpath='{.metadata.labels.cpaas\.io/module-name}'; echo
+# Must print:  logagent
 ```
 
-A single toleration with **only** `operator: Exists` (no `key`, no `effect`) matches **every** taint with **every** effect (Kubernetes core semantics). Nevermore schedules onto every node in the cluster.
+If it prints anything else (e.g. `pub-cluster-migrate`), you picked a different plugin's ModuleInfo — go back and re-select with the `-l` filter.
 
-If you prefer to preserve the stock four baseline tolerations and add a catch-all on top (useful for audit traceability), use:
+## 2. The correct patch — chart-name-scoped `valuesOverride`
+
+The key under `spec.valuesOverride` must be the **chart name** (`ait/chart-alauda-log-agent`), **not** `global`. cluster-transformer's merge pipeline is:
+
+```
+1. globalConfig += valuesOverride["global"]               (if any)
+2. values       += globalConfig                            (values.global = your override)
+3. values       += render(moduleConfig.valuesTemplates[chart])   (WithOverride → re-renders values.global.tolerations from spec.config)
+                                                                  ← step 2's effect is clobbered here
+4. for each override key matching a chart name:
+     values   += valuesOverride[key]                      (WithOverride, LAST — wins over template)
+```
+
+So `valuesOverride["ait/chart-alauda-log-agent"]` lands in step 4, after the template render, and its arrays replace in full.
+
+### 2.1 Minimum patch — tolerate every NoSchedule taint on every node
+
+```bash
+MINFO=$(kubectl get moduleinfo -A -l cpaas.io/module-name=logagent \
+  -o jsonpath='{.items[0].metadata.name}')
+
+cat <<'EOF' | kubectl patch moduleinfo "$MINFO" --type=merge --patch-file=/dev/stdin
+spec:
+  valuesOverride:
+    ait/chart-alauda-log-agent:
+      global:
+        tolerations:
+        - operator: Exists
+          effect: NoSchedule
+EOF
+```
+
+A single `{operator: Exists, effect: NoSchedule}` toleration matches **every** taint with `NoSchedule` effect regardless of key/value (Kubernetes core semantics). `NoExecute` and `PreferNoSchedule` taints are intentionally **not** tolerated — so nevermore still gets evicted off genuinely bad nodes.
+
+### 2.2 Tolerate all effects (the "match everything" catch-all)
+
+If you want nevermore on every node including `NoExecute`-tainted ones:
 
 ```yaml
 spec:
   valuesOverride:
-    global:
-      tolerations:
-      - effect: NoSchedule
-        key: node-role.kubernetes.io/master
-        operator: Exists
-      - effect: NoSchedule
-        key: node-role.kubernetes.io/control-plane
-        operator: Exists
-      - effect: NoSchedule
-        key: node-role.kubernetes.io/cpaas-system
-        operator: Exists
-      - effect: NoSchedule
-        key: node-role.kubernetes.io/infra
-        operator: Exists
-      - operator: Exists   # <-- added catch-all
+    ait/chart-alauda-log-agent:
+      global:
+        tolerations:
+        - operator: Exists      # no key, no effect → matches every taint
 ```
 
-Apply the file-style version with `--patch-file` to avoid shell-escape problems (large JSON on the command line has a history of losing quotes on some platforms):
+**Caveat**: this prevents normal node-problem eviction (e.g. `node.kubernetes.io/unreachable:NoExecute`). Only use when you genuinely want nevermore to stick regardless of node health.
 
-```bash
-cat <<'EOF' | kubectl patch moduleinfo "$MINFO" --type=merge --patch-file=/dev/stdin
+### 2.3 Explicit per-effect form (audit-friendly)
+
+```yaml
 spec:
   valuesOverride:
-    global:
-      tolerations:
-      - effect: NoSchedule
-        key: node-role.kubernetes.io/master
-        operator: Exists
-      - effect: NoSchedule
-        key: node-role.kubernetes.io/control-plane
-        operator: Exists
-      - effect: NoSchedule
-        key: node-role.kubernetes.io/cpaas-system
-        operator: Exists
-      - effect: NoSchedule
-        key: node-role.kubernetes.io/infra
-        operator: Exists
-      - operator: Exists
-EOF
+    ait/chart-alauda-log-agent:
+      global:
+        tolerations:
+        - operator: Exists
+          effect: NoSchedule
+        - operator: Exists
+          effect: NoExecute
+        - operator: Exists
+          effect: PreferNoSchedule
 ```
+
+Functionally equivalent to 2.2 but easier to read and audit later.
+
+### 2.4 Preserve the four baseline tolerations and add a catch-all
+
+The chart's default four baseline tolerations (`master`, `control-plane`, `cpaas-system`, `infra`) are **replaced in full** when you supply a `tolerations:` list via chart-scoped `valuesOverride` — `mergo.WithOverride` on arrays does whole-array replacement, not append. If you want the baseline list PLUS your extra, re-declare them explicitly:
+
+```yaml
+spec:
+  valuesOverride:
+    ait/chart-alauda-log-agent:
+      global:
+        tolerations:
+        - effect: NoSchedule
+          key: node-role.kubernetes.io/master
+          operator: Exists
+        - effect: NoSchedule
+          key: node-role.kubernetes.io/control-plane
+          operator: Exists
+        - effect: NoSchedule
+          key: node-role.kubernetes.io/cpaas-system
+          operator: Exists
+        - effect: NoSchedule
+          key: node-role.kubernetes.io/infra
+          operator: Exists
+        - operator: Exists    # <-- catch-all for any custom taint
+```
+
+In practice, the single catch-all in 2.1 or 2.2 already covers the four baseline taints (since `operator: Exists` with no key matches every key), so re-declaring the baseline list is only useful when you want the audit trail.
 
 ## 3. Verify the change propagates
 
@@ -111,14 +150,17 @@ The chain is `ModuleInfo → ClusterLogCollect → DaemonSet`. Each step reconci
 
 ```bash
 # (a) MInfo override now stored
-kubectl get moduleinfo "$MINFO" -o jsonpath='{.spec.valuesOverride.global.tolerations}' | python3 -m json.tool
+kubectl get moduleinfo "$MINFO" \
+  -o jsonpath='{.spec.valuesOverride.ait/chart-alauda-log-agent.global.tolerations}' \
+  | python3 -m json.tool
 
 # (b) ClusterLogCollect has the list rendered through
 sleep 30
 kubectl get clc nevermore -o jsonpath='{.spec.tolerations}' | python3 -m json.tool
 
 # (c) DaemonSet pod template picked it up
-kubectl -n cpaas-system get ds nevermore -o jsonpath='{.spec.template.spec.tolerations}' | python3 -m json.tool
+kubectl -n cpaas-system get ds nevermore \
+  -o jsonpath='{.spec.template.spec.tolerations}' | python3 -m json.tool
 
 # (d) generation tracking
 echo "DS k8s gen    : $(kubectl -n cpaas-system get ds nevermore -o jsonpath='{.metadata.generation}')"
@@ -128,18 +170,47 @@ echo "DS active-gen : $(kubectl -n cpaas-system get ds nevermore -o jsonpath='{.
 **Signs that the change took hold**:
 
 - `(a)` lists all the tolerations you wrote, **including the `operator` field** on each entry
-- `(b)` matches `(a)` field-for-field
+- `(b)` matches `(a)` field-for-field (and **nothing else** — chart-scoped override replaces the full list)
 - `(c)` matches `(a)` field-for-field
 - `(d)` `active-gen` advanced by at least one
 
-If `(a)` has `operator` but `(b)` or `(c)` loses it, you accidentally patched `spec.config.components.tolerations` instead of `spec.valuesOverride`. See the warning above.
+If `(b)` or `(c)` loses the `operator` field, you accidentally patched `spec.config.components.tolerations` instead of `spec.valuesOverride."ait/chart-alauda-log-agent".global.tolerations`. See the warning in the intro (trap 1).
 
-After nevermore pods roll out (`kubectl -n cpaas-system rollout status ds/nevermore`), they will start scheduling on previously tainted nodes within one DaemonSet update window.
+If `(b)` falls back to the stock four baseline tolerations (and your extras are gone), you used `spec.valuesOverride.global.tolerations` instead of the chart-scoped form. See the warning in the intro (trap 2).
+
+### 3.1 Confirm it's really the override, not a stale pin
+
+If a previous attempt directly patched the `ClusterLogCollect`, sentry will have created a `ResourcePatch` to persist that change. That pin would make the CLC look correct **regardless of whether the ModuleInfo change is actually driving it**. Check:
+
+```bash
+kubectl get resourcepatch -A | grep -i nevermore
+# Should be empty for this diagnostic.
+```
+
+If there's an `rp-xxxxx` pointing at `ClusterLogCollect/nevermore`, delete it, then re-apply the `ModuleInfo` patch and verify again:
+
+```bash
+kubectl delete resourcepatch <rp-name>      # cluster-scoped, no -n
+```
+
+### 3.2 Independent-verification checklist (the five tests)
+
+If you're unsure the override is doing the work, run all five checks — any failing one means something else is holding the state:
+
+| # | Test | Expected |
+|---|---|---|
+| 1 | After patch, CLC has your exact list (operator preserved) | ✓ |
+| 2 | `kubectl get resourcepatch -A` has no entry for nevermore/CLC | ✓ |
+| 3 | Count stays stable 3 min after patch (poll every 60s) | no revert |
+| 4 | `kubectl patch moduleinfo ... --type=json -p '[{"op":"remove","path":"/spec/valuesOverride"}]'` → CLC returns to stock 4 baseline | ✓ |
+| 5 | Re-apply patch → CLC updates again | reproducible |
+
+All five passing = chart-scoped `valuesOverride` is the live driver. (These are the tests run against ACP 4.4 + external-CK on 2026-12-08.)
 
 ## 4. Verify nevermore reaches every node
 
 ```bash
-# Pods that have Running and are ready
+# Pods that are Running and ready
 kubectl -n cpaas-system get pod -l app.kubernetes.io/name=nevermore \
   --field-selector status.phase=Running -o wide | wc -l
 
@@ -151,14 +222,15 @@ The two numbers should match. If not:
 
 - `kubectl -n cpaas-system describe ds nevermore` — look for scheduling errors in events
 - `kubectl get node -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints' | awk '$2!="<none>"'` — list every taint; verify the toleration you added actually covers it
-- If you used a specific-key toleration instead of `operator: Exists` catch-all, double-check the key / effect exactly match
+- If you used an effect-specific toleration (e.g. only `NoSchedule`), double-check the problematic taint's effect — `NoExecute` taints need their own toleration
 
 ## 5. Removing the override
 
 To revert to the installer default:
 
 ```bash
-kubectl patch moduleinfo "$MINFO" --type=json -p '[{"op":"remove","path":"/spec/valuesOverride"}]'
+kubectl patch moduleinfo "$MINFO" --type=json \
+  -p '[{"op":"remove","path":"/spec/valuesOverride"}]'
 ```
 
 The CLC will revert to the chart-default four tolerations within ~30 seconds, and the DaemonSet will roll pods again.
@@ -172,23 +244,24 @@ kubectl delete resourcepatch <rp-name>              # cluster-scoped, no -n need
 
 ## 6. Other overrides with the same mechanism
 
-Anything addressable under `global.*` or the chart's other top-level keys in `values.yaml` can be overridden the same way. Common ones:
+Anything addressable under the chart's top-level keys in `values.yaml` can be overridden the same way, as long as you use the chart name as the top-level key under `valuesOverride`. Common examples:
 
 ```yaml
 spec:
   valuesOverride:
-    global:
-      nodeSelector:
-        workload.type: logging
-      labels:
-        team: observability
-    nevermore:
-      log:
-        batch: 10000              # larger Kafka produce batch
-        worker: 20                # more Kafka producer workers
+    ait/chart-alauda-log-agent:
+      global:
+        nodeSelector:
+          workload.type: logging
+        labels:
+          team: observability
+      nevermore:
+        log:
+          batch: 10000              # larger Kafka produce batch
+          worker: 20                # more Kafka producer workers
 ```
 
-Browse the chart's `values.yaml` to see the full surface. The important rule is the same: use `spec.valuesOverride`, do **not** use `spec.config.components.*` for anything with structured list items like `tolerations` (the typed renderer may drop fields silently).
+Browse the chart's `values.yaml` to see the full surface. The important rule is the same: **chart-name-scoped `valuesOverride`** always wins over the ModuleConfig template, and preserves every field you write (including `operator` on tolerations). Do **not** use `spec.config.components.*` for anything with structured list items like `tolerations` (the typed renderer may drop fields silently), and do **not** use `spec.valuesOverride.global.*` for arrays (the chart template render will clobber them).
 
 ## 7. Related topics
 
