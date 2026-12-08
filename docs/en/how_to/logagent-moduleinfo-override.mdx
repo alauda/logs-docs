@@ -1,0 +1,195 @@
+---
+weight: 80
+---
+
+# How to Customise the Log Collector via `logagent` ModuleInfo
+
+Use this page when `nevermore` (the ACP log-collection DaemonSet) needs configuration that is not reachable from the stock install flow — most commonly:
+
+- **tolerating a custom node taint** (your workload nodes are tainted and nevermore is not scheduling onto them)
+- adjusting `nodeSelector`
+- any other `alauda-log-agent` chart value that must differ from the default rendered by the installer
+
+ACP's `logagent` component is driven by a `ModuleInfo` CR. **Changing `nevermore`'s `DaemonSet` directly is a dead end** — the reconciliation chain `ModuleInfo → ClusterLogCollect → log-collect-operator → DaemonSet` reverts it. This page shows the single correct place to patch.
+
+:::warning Do NOT use `spec.config.components.tolerations`
+
+The `ModuleInfo` CRD exposes a typed field at `spec.config.components.tolerations` that *looks* like the right place to put tolerations. **It silently strips the `operator` field during chart-value rendering**, so `{operator: Exists}` becomes `{effect: "", key: "", value: ""}` — effectively a no-op toleration. Live-verified on ACP 4.4 (external-CK) 2026-12-08.
+
+Always use `spec.valuesOverride` (described below) for toleration overrides. The typed `config.components.tolerations` field is retained only for compatibility.
+:::
+
+## 1. Locate the `logagent` ModuleInfo
+
+Each cluster that runs the log collector has one `ModuleInfo` for `logagent`.
+
+```bash
+# The ModuleInfo is cluster-scoped; the one you care about is usually in the
+# global cluster (or in whichever cluster hosts the log-collect-operator).
+kubectl get moduleinfo -A \
+  -l cpaas.io/module-name=logagent,cpaas.io/cluster-name=global \
+  -o custom-columns=NAME:.metadata.name,VERSION:.spec.version
+```
+
+Copy the `NAME` column (it looks like `global-ea06fc35ddbb311bbd810fe692a4abc8`). All patches below target that name.
+
+## 2. The correct patch — `spec.valuesOverride`
+
+`spec.valuesOverride` is a free-form map that **is fed verbatim to Helm** as chart values, overriding the installer-rendered defaults. Any key inside that matches a path in the chart's `values.yaml` takes effect; `operator` and other fields are preserved.
+
+Minimum viable change to tolerate every taint on every node:
+
+```bash
+MINFO=$(kubectl get moduleinfo -A \
+  -l cpaas.io/module-name=logagent,cpaas.io/cluster-name=global \
+  -o jsonpath='{.items[0].metadata.name}')
+
+kubectl patch moduleinfo "$MINFO" --type=merge -p '{
+  "spec": {
+    "valuesOverride": {
+      "global": {
+        "tolerations": [
+          {"operator": "Exists"}
+        ]
+      }
+    }
+  }
+}'
+```
+
+A single toleration with **only** `operator: Exists` (no `key`, no `effect`) matches **every** taint with **every** effect (Kubernetes core semantics). Nevermore schedules onto every node in the cluster.
+
+If you prefer to preserve the stock four baseline tolerations and add a catch-all on top (useful for audit traceability), use:
+
+```yaml
+spec:
+  valuesOverride:
+    global:
+      tolerations:
+      - effect: NoSchedule
+        key: node-role.kubernetes.io/master
+        operator: Exists
+      - effect: NoSchedule
+        key: node-role.kubernetes.io/control-plane
+        operator: Exists
+      - effect: NoSchedule
+        key: node-role.kubernetes.io/cpaas-system
+        operator: Exists
+      - effect: NoSchedule
+        key: node-role.kubernetes.io/infra
+        operator: Exists
+      - operator: Exists   # <-- added catch-all
+```
+
+Apply the file-style version with `--patch-file` to avoid shell-escape problems (large JSON on the command line has a history of losing quotes on some platforms):
+
+```bash
+cat <<'EOF' | kubectl patch moduleinfo "$MINFO" --type=merge --patch-file=/dev/stdin
+spec:
+  valuesOverride:
+    global:
+      tolerations:
+      - effect: NoSchedule
+        key: node-role.kubernetes.io/master
+        operator: Exists
+      - effect: NoSchedule
+        key: node-role.kubernetes.io/control-plane
+        operator: Exists
+      - effect: NoSchedule
+        key: node-role.kubernetes.io/cpaas-system
+        operator: Exists
+      - effect: NoSchedule
+        key: node-role.kubernetes.io/infra
+        operator: Exists
+      - operator: Exists
+EOF
+```
+
+## 3. Verify the change propagates
+
+The chain is `ModuleInfo → ClusterLogCollect → DaemonSet`. Each step reconciles asynchronously; 30–60 seconds is usually enough.
+
+```bash
+# (a) MInfo override now stored
+kubectl get moduleinfo "$MINFO" -o jsonpath='{.spec.valuesOverride.global.tolerations}' | python3 -m json.tool
+
+# (b) ClusterLogCollect has the list rendered through
+sleep 30
+kubectl get clc nevermore -o jsonpath='{.spec.tolerations}' | python3 -m json.tool
+
+# (c) DaemonSet pod template picked it up
+kubectl -n cpaas-system get ds nevermore -o jsonpath='{.spec.template.spec.tolerations}' | python3 -m json.tool
+
+# (d) generation tracking
+echo "DS k8s gen    : $(kubectl -n cpaas-system get ds nevermore -o jsonpath='{.metadata.generation}')"
+echo "DS active-gen : $(kubectl -n cpaas-system get ds nevermore -o jsonpath='{.metadata.labels.log\.alauda\.io/active-generation}')"
+```
+
+**Signs that the change took hold**:
+
+- `(a)` lists all the tolerations you wrote, **including the `operator` field** on each entry
+- `(b)` matches `(a)` field-for-field
+- `(c)` matches `(a)` field-for-field
+- `(d)` `active-gen` advanced by at least one
+
+If `(a)` has `operator` but `(b)` or `(c)` loses it, you accidentally patched `spec.config.components.tolerations` instead of `spec.valuesOverride`. See the warning above.
+
+After nevermore pods roll out (`kubectl -n cpaas-system rollout status ds/nevermore`), they will start scheduling on previously tainted nodes within one DaemonSet update window.
+
+## 4. Verify nevermore reaches every node
+
+```bash
+# Pods that have Running and are ready
+kubectl -n cpaas-system get pod -l app.kubernetes.io/name=nevermore \
+  --field-selector status.phase=Running -o wide | wc -l
+
+# Total nodes in the cluster
+kubectl get node --no-headers | wc -l
+```
+
+The two numbers should match. If not:
+
+- `kubectl -n cpaas-system describe ds nevermore` — look for scheduling errors in events
+- `kubectl get node -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints' | awk '$2!="<none>"'` — list every taint; verify the toleration you added actually covers it
+- If you used a specific-key toleration instead of `operator: Exists` catch-all, double-check the key / effect exactly match
+
+## 5. Removing the override
+
+To revert to the installer default:
+
+```bash
+kubectl patch moduleinfo "$MINFO" --type=json -p '[{"op":"remove","path":"/spec/valuesOverride"}]'
+```
+
+The CLC will revert to the chart-default four tolerations within ~30 seconds, and the DaemonSet will roll pods again.
+
+If you also manually patched the `ClusterLogCollect` while testing, a sentry `ResourcePatch` was likely created. Clean it up so the revert actually takes:
+
+```bash
+kubectl get resourcepatch -A | grep -i nevermore   # find any rp-xxxxx targeting ClusterLogCollect/nevermore
+kubectl delete resourcepatch <rp-name>              # cluster-scoped, no -n needed
+```
+
+## 6. Other overrides with the same mechanism
+
+Anything addressable under `global.*` or the chart's other top-level keys in `values.yaml` can be overridden the same way. Common ones:
+
+```yaml
+spec:
+  valuesOverride:
+    global:
+      nodeSelector:
+        workload.type: logging
+      labels:
+        team: observability
+    nevermore:
+      log:
+        batch: 10000              # larger Kafka produce batch
+        worker: 20                # more Kafka producer workers
+```
+
+Browse the chart's `values.yaml` to see the full surface. The important rule is the same: use `spec.valuesOverride`, do **not** use `spec.config.components.*` for anything with structured list items like `tolerations` (the typed renderer may drop fields silently).
+
+## 7. Related topics
+
+- [How to Diagnose the Logging Pipeline On Site](./pipeline-diagnosis.mdx) — broader field-diagnosis playbook including "logs from namespace X don't arrive" (common root cause: nevermore missing a taint toleration, exactly what this page fixes)
