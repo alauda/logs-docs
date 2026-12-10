@@ -6,6 +6,22 @@ weight: 18
 
 This page covers the one-shot quickstart script that stands up the storage side of the ACP 4.4 and 4.5 logging stack with an **OpenSearch** backend on a fresh cluster. The quickstart ships with ACP 4.4 and installs cleanly on ACP 4.4 and 4.5. For the ClickHouse backend fresh install, see [Fast Install via Quickstart Script — ClickHouse Backend](./fast-install.mdx); if the customer already runs their own ClickHouse cluster externally, see [Fast Install via Quickstart Script — External ClickHouse Backend](./fast-install-external-clickhouse.mdx); for migrating an existing legacy Elasticsearch stack to OpenSearch, see [Fast Upgrade from Legacy Elasticsearch to OpenSearch](../upgrade/fast-from-es.mdx).
 
+:::warning Supported `opensearch-operator` version — read before downloading the tarball
+
+The log stack has only been validated against **opster `opensearch-operator` v2.8.x** (and compatible older v2.7.x tags). The script installs whatever version the ACP cluster's `platform` CatalogSource currently advertises for `opensearch-operator`; the midware team has started shipping **`opensearch-operator` v3.0.x** through the same catalog, and if that is what the cluster advertises, **stop and talk to the log team first** — the `OpenSearchCluster` CRD shape (`opensearch.opster.io/v1`), the `securityconfig-update` Job contract, and the admin-password Secret layout have not been re-tested on opster 3.0, and the quickstart templates (`51-opensearch-cluster.yaml`, Stage 1 wait, Stage 5 Secret read) will not necessarily render or wait correctly.
+
+The operand pin (`OS_VERSION=3.7.0`, OpenSearch data engine 3.7 image) is **not** the operator version — operand 3.7 is the data engine shipped by opster 2.8, and the two are decoupled.
+
+Verify before continuing:
+
+```bash
+kubectl -n cpaas-system get packagemanifest opensearch-operator \
+  -o jsonpath='{.status.channels[*].currentCSV}{"\n"}'
+```
+
+Any CSV starting with `opensearch-operator.v3` ⇒ downgrade the Subscription channel to a 2.8-compatible channel before running `./install.sh`. Full rationale lives in §1.2 OperatorHub PackageManifests below.
+:::
+
 Pick this path when:
 
 - The target cluster is a **fresh** ACP 4.4 or 4.5 install (no legacy `AppRelease/logcenter`, no existing `PlatformLogForward`).
@@ -57,6 +73,28 @@ kubectl -n cpaas-system get packagemanifest \
 ```
 
 All three rows must report a non-empty `AGE`.
+
+:::warning Supported `opensearch-operator` version — up to v2.8.x
+
+The log stack is validated against **opster `opensearch-operator` v2.7.x / v2.8.x** only (the operator; the operand `OS_VERSION=3.7.0` is the OpenSearch 3.7 data engine image, which is what opster 2.8 ships). The script picks whatever version the `platform` CatalogSource currently advertises for `opensearch-operator`; if that advertises **v3.0 or newer, stop and talk to the log team first**. opster 3.0 is a separate major shipped by the midware team through the same catalog; its CRD (`opensearch.opster.io/v1`) default field semantics, security-bootstrap Job name/shape, and admin-password Secret conventions have not been re-tested against the quickstart templates. Stage 1 wait conditions and Stage 5 Secret read may silently misalign.
+
+Verify the current CSV:
+
+```bash
+kubectl -n cpaas-system get packagemanifest opensearch-operator \
+  -o jsonpath='{.status.channels[*].currentCSV}{"\n"}'
+```
+
+If the output lists a `opensearch-operator.v3*` CSV, downgrade the Subscription channel to a 2.8-compatible channel before running `./install.sh`:
+
+```bash
+kubectl -n cpaas-system get packagemanifest opensearch-operator \
+  -o jsonpath='{range .status.channels[*]}{.name}{"  →  "}{.currentCSV}{"\n"}{end}'
+```
+
+Pick the channel whose `currentCSV` is `opensearch-operator.v2.8.*` (or `.v2.7.*`), then set `OLM_CHANNEL_OPENSEARCH=<that-channel>` in your `install.env` (Section 3).
+
+:::
 
 The script auto-detects operators that are already installed (`Succeeded` CSV) and skips the Subscription for each one — safe to re-run on clusters that already have any subset of the three operators.
 
