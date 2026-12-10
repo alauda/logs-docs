@@ -98,6 +98,50 @@ Notes on this prerequisite:
 - **If you change the CH side after the PLF is created**, you cannot change the PLF names to follow — `spec.clickhouse.tieredPolicy` is immutable (see the warning in Step 3). Plan the names before you create the PLF.
 - `<move_factor>` controls when CH proactively moves parts to the next volume; `0.2` means 20% of the hot volume's free space remaining. See the ClickHouse docs for other `<storage_configuration>` knobs (encryption, keep_free_space_bytes, max_data_part_size_bytes, …) that go in the same file.
 
+:::info Which XML names map to `storagePolicyName` / `coldVolumeName`?
+
+Both PLF fields take the **XML element key** — the tag name under
+`<policies>` / `<volumes>` — **not** the value of any `<disk>` element
+inside. The two are often confused, so here is the mapping drawn
+explicitly against the sample above:
+
+```xml
+<disks>
+    <s3_disk>…</s3_disk>                       <!-- (a) disk name -->
+</disks>
+<policies>
+    <s3_tiered>                                <!-- (b) → storagePolicyName: s3_tiered -->
+        <volumes>
+            <hot><disk>default</disk></hot>    <!-- "default" here is a disk name, not a volume name -->
+            <cold>                             <!-- (c) → coldVolumeName: cold -->
+                <disk>s3_disk</disk>           <!-- "s3_disk" here is a disk name, not a volume name -->
+            </cold>
+        </volumes>
+    </s3_tiered>
+</policies>
+```
+
+So for this XML the PLF has:
+
+```yaml
+spec:
+  clickhouse:
+    tieredPolicy:
+      storagePolicyName: s3_tiered   # (b), not "s3_disk" or "default"
+      coldVolumeName:    cold        # (c), not "s3_disk"
+```
+
+The disk names (`s3_disk`, `default`) only appear inside `storage.xml`
+to connect volumes to physical / object storage — they are never named
+directly in the PLF.
+
+Example of a config where this distinction matters: if the CH DBA named
+the policy `log_s3_cold` and the volume `cold` with an inner disk
+`s3_cold`, PLF is `storagePolicyName: log_s3_cold`,
+`coldVolumeName: cold` — the inner `s3_cold` disk name does not appear
+in the PLF.
+:::
+
 ## 1. Create the S3 credential Secret
 
 Store the S3 credentials in a Secret in `cpaas-system` on the storage cluster. The Secret name is used by `PlatformLogForward.spec.clickhouse.s3Cold.secretRef` in Step 3, and can be any DNS-safe name.
@@ -208,8 +252,8 @@ spec:
 | Field | Meaning |
 | --- | --- |
 | `spec.clickhouse.tieredPolicy.enabled` | Master switch for hot / cold tiering. `false` (the default) keeps all data on local storage until it is deleted by the hot TTL. |
-| `spec.clickhouse.tieredPolicy.storagePolicyName` | Name of the ClickHouse storage policy (an entry under `<storage_configuration><policies>` in the CH XML config) that points at both hot and cold volumes. Default `s3_tiered`. The name **must match** the policy name you defined in your `ClickHouseInstallation`, otherwise `CREATE TABLE … SETTINGS storage_policy='…'` fails. |
-| `spec.clickhouse.tieredPolicy.coldVolumeName` | Name of the cold-tier `<volumes>` entry under that policy. Default `cold`. The name **must match** the volume name defined in the CH XML config, otherwise `ALTER TABLE … MODIFY TTL … TO VOLUME '…'` fails. |
+| `spec.clickhouse.tieredPolicy.storagePolicyName` | Name of the ClickHouse storage policy. In the CH XML config this is the **tag name** directly under `<storage_configuration><policies>` — not the name of any `<disk>` inside it. Default `s3_tiered`. The name **must match** the policy name you defined in your `ClickHouseInstallation`, otherwise `CREATE TABLE … SETTINGS storage_policy='…'` fails. See the "Which XML names map to…" callout in the Prerequisite section. |
+| `spec.clickhouse.tieredPolicy.coldVolumeName` | Name of the cold-tier `<volumes>` entry under that policy — the **tag name** directly under `<volumes>`, not the inner `<disk>` value. Default `cold`. The name **must match** the volume name defined in the CH XML config, otherwise `ALTER TABLE … MODIFY TTL … TO VOLUME '…'` fails (CH returns `Unknown volume`). |
 | `spec.clickhouse.s3Cold.secretRef` | Secret that carries the S3 credentials and endpoint. Reference the Secret you created in Step 1. |
 | `spec.clickhouse.ttl.<log-type>` | Hot retention per log type, in days. Records older than this move from local storage into cold storage (when tiering is enabled) or are deleted (when it is not). Valid log-type keys: `logWorkload`, `logPlatform`, `logSystem`, `logKubernetes`, `event`, `audit`. |
 | `spec.clickhouse.coldTTL.<log-type>` | Cold retention per log type, in days. Records older than this are deleted from S3. Set to `0` to keep the log type on cold storage indefinitely. Same keys as `ttl`. |
