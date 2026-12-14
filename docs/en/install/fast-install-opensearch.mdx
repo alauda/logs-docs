@@ -208,7 +208,7 @@ Writes CR YAML into `./rendered/` without touching the cluster. Review, hand-edi
 ./install.sh install.env
 ```
 
-The live run reads `./rendered/` per stage, so hand edits survive. It also mints the `mq-conn` and `os-conn` Secrets with real live data (strimzi cluster CA, opster admin credentials) — those are **not** written in render mode because they need a live cluster to be read from.
+The live run reads `./rendered/` per stage, so hand edits survive. Connection Secret files are deliberately skipped during render. During the live run, `30-mq-conn-secret.yaml` and `60-os-conn-secret.yaml` are always rendered from live values; stale copies with those names under `./rendered/` are ignored. This keeps the Kafka CA, OpenSearch endpoint, and generated admin credentials from being replaced by render-time placeholders. All other rendered manifests continue to honor review edits.
 
 ### 4.2 Direct live apply
 
