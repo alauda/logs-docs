@@ -930,4 +930,5 @@ Once every Extension above reports installed:
 
 - Walk the seven-step [How to Verify a Fresh Install of the Logging Stack](./post-install-verification.mdx) checklist to confirm the write path and the read path are both working end to end.
 - If a step fails, jump straight to the matching entry in [Troubleshooting the Logging Stack](../how_to/troubleshooting.mdx).
+- If the `global` cluster is part of an **active/standby disaster-recovery pair**, deploy [How to Add Custom etcd-sync Ignore Rules on the Log Storage Cluster](../how_to/dr-custom-etcd-sync-ignore-cm.mdx) before the first etcd-sync pass — the released v4.4 `log-storage-operator` baseline ignore list does not yet cover the Kafka CR groups or the strimzi-generated Secrets, so those would otherwise be replicated and overwrite the standby's local credentials.
 - When you eventually retire this install, follow [How to Uninstall the Logging Stack](../how_to/uninstall.mdx). The external ClickHouse (or OpenSearch) cluster, the external Kafka cluster, and the two SRE-authored connection Secrets are outside the Extension lifecycle — that page names the exact commands to reclaim each.
