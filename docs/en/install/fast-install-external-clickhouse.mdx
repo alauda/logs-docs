@@ -4,13 +4,13 @@ weight: 17
 
 # Fast Install via Quickstart Script — External ClickHouse Backend
 
-This page covers the one-shot quickstart script that stands up the storage side of the ACP 4.4 and 4.5 logging stack **against a customer-managed ClickHouse cluster**, on a fresh target cluster. The quickstart ships with ACP 4.4 and installs cleanly on ACP 4.4 and 4.5. For the standard install where the script also provisions ClickHouse in-cluster, see [Fast Install via Quickstart Script — ClickHouse Backend](./fast-install.mdx); for the detailed, UI-driven external ClickHouse walkthrough, see [How to Integrate the Logging Stack with an External ClickHouse](../how_to/external-clickhouse.mdx).
+This page covers the one-shot quickstart script that stands up the storage side of the ACP 4.4 and 4.5 logging stack **against a customer-managed ClickHouse cluster**, on a fresh target cluster. The quickstart ships with ACP 4.4 and installs cleanly on ACP 4.4 and 4.5. For the standard install where the script also provisions ClickHouse in-cluster, see [Fast Install via Quickstart Script — ClickHouse Backend](./fast-install.mdx).
 
 :::warning Version compatibility — read before downloading the tarball
 
 Two version ceilings apply to this flow **before** you download the tarball or involve the customer DBA:
 
-1. **Customer ClickHouse server**: supported range is `v24.x ≤ CH ≤ v25.8` (recommended `v25.8.x` LTS). **`v26.x` is not yet supported** — CH 26.7 extended the `DateTime64` range and CH 26.8 changed the JSONEachRow default for unquoted numbers from "`DateTime64` ns raw tick" to "Unix seconds", which breaks `aggregate-vector` ingestion with `Code: 407 DECIMAL_OVERFLOW`. Full rationale lives in [How to Integrate the Logging Stack with an External ClickHouse §1.4](../how_to/external-clickhouse.mdx#14-supporting-components-installed-on-the-storage-cluster-by-the-sre).
+1. **Customer ClickHouse server**: supported range is `v24.x ≤ CH ≤ v25.8` (recommended `v25.8.x` LTS). **`v26.x` is not yet supported** — CH 26.7 extended the `DateTime64` range and CH 26.8 changed the JSONEachRow default for unquoted numbers from "`DateTime64` ns raw tick" to "Unix seconds", which breaks `aggregate-vector` ingestion with `Code: 407 DECIMAL_OVERFLOW`.
 2. **If the customer manages CH through `middleware/clickhouse-operator`** (ACP chop): that chop operator must be **≤ v4.4.0** — the schema-migrations contract and the `ClickHouseInstallation` resource shape have not been re-tested on chop 4.5+. Customers using upstream `altinity/clickhouse-operator`, bare StatefulSets, or DBaaS are **not** bound by this rule — only CH server version 1️⃣ above applies to them.
 
 Ask the customer DBA to run `SELECT version();` and confirm their chop version (if any) **before** running `./install.sh`.
@@ -43,7 +43,7 @@ The `STATUS` column must be `Running` before you continue.
 
 ### 1.1 External ClickHouse — non-negotiable requirements
 
-These are the same five hard requirements as in [How to Integrate the Logging Stack with an External ClickHouse](../how_to/external-clickhouse.mdx), restated briefly. Confirm all of them with the customer DBA **before** running the script, or `PlatformLogForward` will never reach `Ready=True`.
+These are the five hard requirements for the customer-managed ClickHouse path. Confirm all of them with the customer DBA **before** running the script, or `PlatformLogForward` will never reach `Ready=True`.
 
 1. **ReplicatedMergeTree + Keeper (or ZooKeeper).** Every table the operator creates uses `ENGINE = ReplicatedMergeTree(...)` and every DDL is `ON CLUSTER '<name>'`. Even a single-node external CH needs Keeper or ZK configured; the operator does not fall back to plain `MergeTree`.
 2. **Cluster macro.** `{cluster}`, `{shard}`, and `{replica}` macros must resolve in the CH server config. Verify from the customer side:
@@ -64,7 +64,7 @@ These are the same five hard requirements as in [How to Integrate the Logging St
    Skipping this makes PLF stuck Ready=False (`razor` pings the database at startup and crashloops); the script's Stage 4 wait will time out and the die message points you here.
 5. **Network reachability.** Pods in the `cpaas-system` namespace (`aggregate-vector`, `razor`, operator-derived `schema-migrations` Job) must be able to resolve DNS for the CH endpoint and open a TCP connection. NetworkPolicy, firewalls, and egress gateways must all permit it.
 6. **Endpoint scheme + port.** The HTTP interface is `:8123` by default, HTTPS `:8443`. The script accepts either. Self-signed HTTPS certificates are not yet supported in this iteration — see [Known limitations](#known-limitations) below.
-7. **CH server version.** Supported range: **v24.x ≤ CH ≤ v25.8** (recommended: `v25.8.x` LTS). **v26.x and later are not yet supported** — CH 26.7 extended the `DateTime64` range and CH 26.8 changed the JSONEachRow default for unquoted numbers from "`DateTime64` ns raw tick" to "Unix seconds", which causes `aggregate-vector` log ingestion to fail with `Code: 407 DECIMAL_OVERFLOW`. See [How to Integrate the Logging Stack with an External ClickHouse §1.4](../how_to/external-clickhouse.mdx#14-supporting-components-installed-on-the-storage-cluster-by-the-sre) for the full explanation.
+7. **CH server version.** Supported range: **v24.x ≤ CH ≤ v25.8** (recommended: `v25.8.x` LTS). **v26.x and later are not yet supported** — CH 26.7 extended the `DateTime64` range and CH 26.8 changed the JSONEachRow default for unquoted numbers from "`DateTime64` ns raw tick" to "Unix seconds", which causes `aggregate-vector` log ingestion to fail with `Code: 407 DECIMAL_OVERFLOW`.
 
 :::info Chop operator version, if the customer manages CH through `middleware/clickhouse-operator`
 
