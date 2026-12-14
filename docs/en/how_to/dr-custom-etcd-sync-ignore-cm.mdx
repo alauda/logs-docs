@@ -1,0 +1,209 @@
+---
+weight: 85
+---
+
+# How to Add Custom etcd-sync Ignore Rules on the Log Storage Cluster
+
+Use this page to **stand up disaster recovery (DR) on the released v4.4 log stack today**, without waiting for a new `log-storage-operator` release. The released v4.4 operator ships a baseline etcd-sync ignore list that covers everything **it owns**, but it does **not** cover the SRE-owned Kafka CR groups or the strimzi-generated Kafka CA / mTLS Secrets. Without those two sets of rules, the active site's Kafka credentials replicate across to the standby on every etcd-sync pass and the standby's clients (razor / aggregate-vector / LogForward) lose auth after failover.
+
+The fix (adding those rules to the operator) is already in-flight on `master` and `release-4.4` but requires an operator release cycle to reach customers. **This page gives SRE a workaround that runs on the currently released operator**: apply a single sibling ConfigMap with the missing rules, and the pair is DR-safe.
+
+:::info Operator baseline is already in place
+`log-storage-operator` publishes its own etcd-sync ignore rules on install — see [How the operator seeds ignore rules](#how-the-operator-seeds-its-own-rules) at the bottom. That list covers every operator-derived workload / RBAC / Secret / ConfigMap / CR, plus the `log.alauda.io` + `clickhouse.altinity.com` API groups. **This page only adds the two gaps that remain on released v4.4**: Kafka CR groups and strimzi-generated Secrets.
+:::
+
+## Why a separate ConfigMap
+
+`etcd-sync` discovers rule ConfigMaps by **label selector** across all namespaces:
+
+```
+LabelSelector: etcd-sync.cpaas.io/enabled=true
+```
+
+Every ConfigMap that carries this label is pulled in and its `ignore-equal.txt` / `ignore-prefix-file.txt` keys are **merged**. So the correct workaround is to **create a new ConfigMap with the label and your extra rules** — not to edit the operator's `log-storage-etcd-sync-rules`.
+
+Benefits vs editing the operator's ConfigMap:
+
+- The operator's reconciler is **create-only** and would not clobber your edit today, but a future refactor (or a different operator) carrying ownerReferences could. A separate ConfigMap sidesteps that risk permanently.
+- Clean audit trail: your extra rules live in a ConfigMap you own, not mixed into the operator's output.
+- Easy rollback: `kubectl delete configmap <your-cm>` reverts without touching anything the operator wrote.
+
+## 1. The ConfigMap
+
+Apply this on the **storage cluster**, in the same namespace the log stack runs in (default `cpaas-system`).
+
+The CM below bundles **everything the released v4.4 `log-storage-operator` baseline is still missing** for a healthy DR install — the Kafka CR groups and the strimzi-generated Secrets. Apply it once on both sides of the DR pair before the first sync pass.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: log-stack-dr-extra-ignore            # any name; must be unique in the namespace
+  namespace: cpaas-system
+  labels:
+    etcd-sync.cpaas.io/enabled: "true"       # MANDATORY — etcd-sync discovery ticket
+  annotations:
+    etcd-sync.cpaas.io/weight: "20"          # OPTIONAL — priority tie-breaker; product CMs
+                                              # conventionally sit at 10–20; higher wins the
+                                              # final decision when the same key is contested.
+                                              # Not needed if the rules here don't overlap
+                                              # anything else. Default 0.
+data:
+  # ---- Prefix ignores. One `/registry/<group>[/<pluralresource>]/` per line.
+  #      Lines are trimmed; blank lines and `#`-comments are skipped. ----
+  ignore-prefix-file.txt: |
+    # ---------------------------------------------------------------------
+    # Entire strimzi API group. Every CR under kafka.strimzi.io is Kafka-
+    # cluster-scoped (kafkas / kafkausers / kafkatopics / kafkanodepools /
+    # kafkabridges / kafkaconnects / kafkaconnectors / kafkamirrormakers /
+    # kafkamirrormaker2s / kafkarebalances) — each DR cluster keeps its
+    # own, so the whole group must stay local. Group-level prefix is safe
+    # here because kafka.strimzi.io is Kafka-exclusive; future strimzi
+    # CRDs (e.g. KafkaConnectS2I additions) are covered automatically.
+    # ---------------------------------------------------------------------
+    /registry/kafka.strimzi.io/
+
+    # ---------------------------------------------------------------------
+    # Alauda middleware CR wrappers for Kafka (RdsKafka de-sugars into
+    # strimzi CRs). CANNOT use whole-group prefix here because
+    # middleware.alauda.io is shared with non-Kafka RDS products
+    # (rdsmysqls, rdsredises, etc.). Keep resource-scoped.
+    # ---------------------------------------------------------------------
+    /registry/middleware.alauda.io/rdskafkas/
+    /registry/middleware.alauda.io/rdskafkausers/
+    /registry/middleware.alauda.io/rdstopics/
+
+  # ---- Exact-match ignores. One `/registry/<etcd-path>/<ns>/<name>` per line. ----
+  ignore-equal.txt: |
+    # ---------------------------------------------------------------------
+    # Strimzi-generated Kafka CA material + operator/exporter mTLS certs.
+    # These Secrets are regenerated per cluster on first Kafka start and
+    # MUST stay local — overwriting the standby's copy with the active's
+    # means the standby cannot verify its own broker certs after failover,
+    # and all clients (razor / aggregate-vector / LogForward) lose auth.
+    #
+    # Names assume the quickstart default KAFKA_NAME=cpaas-kafka.
+    # If install.env set a different KAFKA_NAME, rewrite the prefix.
+    # ---------------------------------------------------------------------
+    /registry/secrets/cpaas-system/cpaas-kafka-cluster-ca
+    /registry/secrets/cpaas-system/cpaas-kafka-cluster-ca-cert
+    /registry/secrets/cpaas-system/cpaas-kafka-clients-ca
+    /registry/secrets/cpaas-system/cpaas-kafka-clients-ca-cert
+    /registry/secrets/cpaas-system/cpaas-kafka-cluster-operator-certs
+    /registry/secrets/cpaas-system/cpaas-kafka-entity-topic-operator-certs
+    /registry/secrets/cpaas-system/cpaas-kafka-entity-user-operator-certs
+    /registry/secrets/cpaas-system/cpaas-kafka-kafka-exporter-certs
+```
+
+### What this CM does NOT need to list (already covered by the operator baseline)
+
+The released `log-storage-operator` v4.4 already ignores these — do not add them again:
+
+| Resource family | Covered by |
+|---|---|
+| `log.alauda.io` group (PlatformLogForward, LogForward) | Prefix `/registry/log.alauda.io/` |
+| **`clickhouse.altinity.com` group (ClickHouseInstallation, ClickHouseKeeperInstallation, ClickHouseOperatorConfiguration)** | Prefix `/registry/clickhouse.altinity.com/` |
+| `platform-default-mq-conn` / `-ch-conn` / `-os-conn` | Exact match |
+| `platform-logging-password` (KafkaUser SASL password Secret) | Exact match |
+| `log-database-bearer-auth` (razor-derived token) | Exact match |
+| Operator-derived Deployments / Services / ConfigMaps / RBAC / Jobs | Exact match |
+| Feature/log-center, AlertRule/\<CH>, MonitorDashboard/\<log-\*> | Exact match (cross-group CRs) |
+
+So **this page only covers the two gaps: Kafka CRs and strimzi auto-generated Secrets**. ClickHouse side is fully handled by the baseline.
+
+Apply:
+
+```bash
+kubectl apply -f log-stack-dr-kafka-ignore.yaml
+```
+
+## 2. Why these specific Kafka Secrets
+
+Strimzi's cluster-operator regenerates these on every cluster install. Their **names are deterministic** (prefix = Kafka CR name), so the active and standby end up with identically-named Secrets whose content differs — which is exactly what etcd-sync overwrites unless told not to.
+
+| Secret name (KAFKA_NAME=cpaas-kafka) | What it holds | Why DR-ignore |
+| --- | --- | --- |
+| `cpaas-kafka-cluster-ca` | cluster CA private key | Must stay local; overwriting breaks the standby's broker-cert chain |
+| `cpaas-kafka-cluster-ca-cert` | cluster CA public cert | Clients pinned to standby's CA would reject the active's |
+| `cpaas-kafka-clients-ca` | clients CA private key | Same reason as cluster CA |
+| `cpaas-kafka-clients-ca-cert` | clients CA public cert | Same reason |
+| `cpaas-kafka-cluster-operator-certs` | cluster-operator → broker mTLS | Per-cluster PKI |
+| `cpaas-kafka-entity-topic-operator-certs` | entity-topic-operator mTLS | Per-cluster PKI |
+| `cpaas-kafka-entity-user-operator-certs` | entity-user-operator mTLS | Per-cluster PKI |
+| `cpaas-kafka-kafka-exporter-certs` | kafka-exporter → broker mTLS | Per-cluster PKI |
+
+**Why `cpaas-kafka-broker-<uuid>-N` and `cpaas-kafka-controller-<uuid>-N` are NOT in the list**: strimzi suffixes these with a per-cluster UUID hash, so the etcd keys on the active and standby **do not collide**. etcd-sync naturally leaves them alone.
+
+## 3. If you used a different `KAFKA_NAME`
+
+`chart-alauda-log-quickstart`'s `install.env` exposes `KAFKA_NAME` (default `cpaas-kafka`). If your install set a different name, every entry in §1 needs the prefix replaced. Example — `KAFKA_NAME=ares-ext-kafka`:
+
+```
+/registry/secrets/cpaas-system/ares-ext-kafka-cluster-ca
+/registry/secrets/cpaas-system/ares-ext-kafka-cluster-ca-cert
+...
+```
+
+## 4. Preferred path — different `KAFKA_NAME` per side
+
+The ConfigMap in §1 is a **belt-and-suspenders** safety net. The clean DR layout is:
+
+- Active site: `KAFKA_NAME=cpaas-kafka-site-a`
+- Standby site: `KAFKA_NAME=cpaas-kafka-site-b`
+
+Different names ⇒ different etcd keys ⇒ nothing to overwrite ⇒ no rules needed. Set this in `install.env` on each side **before running `install.sh`**. `platform-default-mq-conn`, `platform-default-ch-conn`, and `platform-default-os-conn` can be similarly separated via `MQ_CONN_SECRET_NAME` / `CH_CONN_SECRET_NAME` / `OS_CONN_SECRET_NAME`.
+
+Use the §1 ConfigMap only when you cannot change the install (already running on both sides with the default name, or an existing cluster that cannot be re-installed).
+
+## 5. Verify
+
+```bash
+# Rules are discovered: label selector picks up your CM
+kubectl -n cpaas-system get configmap \
+  -l etcd-sync.cpaas.io/enabled=true \
+  -o custom-columns=NAME:.metadata.name,WEIGHT:.metadata.annotations.etcd-sync\\.cpaas\\.io/weight
+
+# Expect to see both the operator's CM and yours:
+#   log-storage-etcd-sync-rules    10
+#   log-stack-dr-kafka-ignore      20
+```
+
+Inside the etcd-sync pod the snapshot refresh is log-visible:
+
+```bash
+# Replace with the actual namespace/pod of the etcd-sync workload on your platform
+kubectl -n <etcd-sync-ns> logs deploy/etcd-sync --tail=100 | grep -iE "snapshot|rule"
+```
+
+Next DR sync cycle should skip the listed Secrets. A quick smoke test: on the standby side, record `kubectl -n cpaas-system get secret cpaas-kafka-cluster-ca -o yaml | grep -A2 data:`; trigger a fresh DR sync (or wait one cycle); the standby's content should **not** change.
+
+## 6. Rollback
+
+```bash
+kubectl -n cpaas-system delete configmap log-stack-dr-kafka-ignore
+```
+
+Deletes your rules immediately; the operator's baseline rules are untouched. If you still have an active DR sync running, the next pass will go back to its pre-ignore behaviour.
+
+## 7. Upgrade safety
+
+- **log-storage-operator upgrade**: your ConfigMap is not owned by the operator (no ownerRef, different name). `ensureEtcdSyncRulesCMOnce` sees its own CM, exits early, and does not look at yours.
+- **sentry 3-way merge**: unless you add a chart-management label yourself, sentry treats this as SRE-created and ignores it. If you want an extra safety margin, add `skip-sync-on-upgrade=true` as per your platform's sentry conventions — but it is not required.
+- **Cluster re-install**: a fresh install will not drop your ConfigMap unless you explicitly delete `cpaas-system` namespace or the ConfigMap by name.
+
+## How the operator seeds its own rules \{#how-the-operator-seeds-its-own-rules}
+
+The log-storage-operator ships an identical-shape ConfigMap at install time:
+
+- **Name**: `log-storage-etcd-sync-rules` in `cpaas-system`
+- **Labels**: same `etcd-sync.cpaas.io/enabled: "true"` ticket
+- **Annotations**: `etcd-sync.cpaas.io/weight: "10"`
+- **Data**: baseline ignores covering every operator-derived resource (Deployments / Services / ConfigMaps / Secrets / RBAC / CRs under `log.alauda.io` + `clickhouse.altinity.com`, plus the Kafka CR groups under `middleware.alauda.io` and `kafka.strimzi.io`).
+
+The operator writes this ConfigMap as **create-only**: if it already exists (even with modifications), the operator leaves it alone. This exists primarily so an SRE could edit it as a last resort, but creating your own ConfigMap (this page's approach) is cleaner.
+
+## Related topics
+
+- [How to Customise the Log Collector via `logagent` ModuleInfo](./logagent-moduleinfo-override.mdx)
+- [How to Use S3 Storage with ClickHouse](./clickhouse-s3-storage.mdx)
+- [Installation](../install/index.mdx) — where `KAFKA_NAME` and `*_SECRET_NAME` knobs live.
