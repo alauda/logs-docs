@@ -369,3 +369,11 @@ kubectl -n cpaas-system delete platformlogforward platform-default
   Full `CH_TLS_CA` / `CH_TLS_SKIP_VERIFY` support is planned for a follow-up release.
 
 - **CH version upgrades and backup/restore are the customer's responsibility.** The operator writes schema and data only; it does not run `clickhouse-backup`, does not scale the CH cluster, and does not reconcile the `remote_servers` or `macros` configuration. Coordinate CH version changes (especially across major CH versions) with a non-production regression pass first.
+
+## Related \{#related}
+
+- [Installation](./index.mdx) — Full manual `kubectl apply` walkthrough for both the external-CK and the ClickHouse-installed paths.
+- [Post-install Verification](./post-install-verification.mdx) — Seven-step end-to-end verification after any install path.
+- [Manual Install — External ClickHouse](./manual-install-external-clickhouse.mdx) — Full-control counterpart to this scripted path.
+- [Troubleshooting the Logging Stack](../how_to/troubleshooting.mdx) — Common failure index.
+- [How to Add Custom etcd-sync Ignore Rules on the Log Storage Cluster](../how_to/dr-custom-etcd-sync-ignore-cm.mdx) — Required when deploying the pair as a DR (active/standby) pair on the released v4.4 operator: fills the two gaps (Kafka CR groups, strimzi-generated Secrets) the baseline ignore list does not yet cover. The external CH side is already handled by the operator baseline.
