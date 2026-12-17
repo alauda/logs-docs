@@ -153,22 +153,33 @@ preserved. Without the rule the same iteration landed as six 60-byte rows.
 
 ## Rollback
 
-```bash
-# 1. Restore the original template.
-kubectl -n cpaas-system get cm nevermore-config -o yaml \
-  | sed '/multiline:/,/max_lines: 500$/d' \
-  | kubectl apply -f -
-# OR: edit the CM back by hand and remove the multiline block.
+Remove the `multiline:` block from the ConfigMap and let Sentry clean up.
+The one-liner below deletes the `multiline:` → `max_lines: 500` lines from
+the live ConfigMap in place:
 
-# 2. Remove the Sentry ResourcePatch, so a future chart upgrade's baseline
-# template is the one in the new chart (not the patched one from before).
-kubectl -n cpaas-system delete rpch <rp-xxxxx>
+```bash
+kubectl -n cpaas-system get cm nevermore-config -o yaml \
+  | sed '/^  multiline:$/,/^    max_lines: 500$/d' \
+  | kubectl apply -f -
 ```
 
-Filebeat reloads within ~10 seconds and resumes one-record-per-line
-collection. Records already written to ClickHouse while the multi-line rule
-was active keep their merged shape — this rollback only affects new log
-events.
+`kubectl apply` prints one warning line (`last-applied-configuration
+annotation missing`) the first time this is run on a chart-managed
+ConfigMap; it is harmless — the change takes effect either way.
+
+**Do not** `kubectl delete` the `rpch` by hand. When the ConfigMap matches
+the chart template again, Sentry removes the `rpch` automatically within
+a few seconds. Verify with:
+
+```bash
+kubectl -n cpaas-system get rpch -o wide | grep nevermore-config || echo "rpch gone"
+```
+
+Filebeat reloads within ~10 seconds (nevermore may do a rolling restart
+of its pods in the course of reconciling; either way Filebeat ends up on
+the restored config). Records already written to ClickHouse while the
+multi-line rule was active keep their merged shape — the rollback only
+affects new log events.
 
 ## Related
 
