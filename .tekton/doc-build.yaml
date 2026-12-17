@@ -37,16 +37,17 @@ spec:
 
 
   pipelineRef:
-    resolver: hub
+    # Switched from `resolver: hub` (catalog=alauda, version=0.1) for the same
+    # reason as `doc-pr-build.yaml`: the Artifact Hub shim no longer serves
+    # `product-docs-pipeline`. The Pipeline CR is in `docs-build`.
+    resolver: cluster
     params:
-    - name: catalog
-      value: alauda
     - name: kind
       value: pipeline
     - name: name
       value: product-docs-pipeline
-    - name: version
-      value: "0.1"
+    - name: namespace
+      value: docs-build
 
   workspaces:
     - name: source

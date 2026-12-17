@@ -35,16 +35,20 @@ spec:
 
 
   pipelineRef:
-    resolver: hub
+    # Switched from `resolver: hub` (catalog=alauda, version=0.1) because the
+    # Artifact Hub shim no longer serves `product-docs-pr-pipeline` — any PR
+    # here fails with `CouldntGetPipeline / not found on hub`. The actual
+    # Pipeline CR is present in the `docs-build` namespace and is what other
+    # product-docs repos (e.g. cnpg) already resolve against via the cluster
+    # resolver, so align with them.
+    resolver: cluster
     params:
-    - name: catalog
-      value: alauda
     - name: kind
       value: pipeline
     - name: name
       value: product-docs-pr-pipeline
-    - name: version
-      value: "0.1"
+    - name: namespace
+      value: docs-build
 
   workspaces:
     - name: source
