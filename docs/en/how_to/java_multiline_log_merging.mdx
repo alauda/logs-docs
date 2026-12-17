@@ -153,33 +153,46 @@ preserved. Without the rule the same iteration landed as six 60-byte rows.
 
 ## Rollback
 
-Remove the `multiline:` block from the ConfigMap and let Sentry clean up.
-The one-liner below deletes the `multiline:` → `max_lines: 500` lines from
-the live ConfigMap in place:
+**Delete the ResourcePatch. The ConfigMap reverts by itself.**
+
+The `rpch` created when the Enable step ran stores the full desired
+content of `filebeat-log-containers.yml` (an `op: replace` JSON patch,
+not a diff). While it exists, Sentry reapplies that content whenever the
+ConfigMap drifts from it — so `kubectl apply` / `kubectl edit` on the
+ConfigMap alone will NOT roll back: Sentry re-pins the patched content
+within seconds.
+
+Delete the `rpch` instead:
 
 ```bash
-kubectl -n cpaas-system get cm nevermore-config -o yaml \
-  | sed '/^  multiline:$/,/^    max_lines: 500$/d' \
-  | kubectl apply -f -
+# Find the rpch that targets nevermore-config.
+kubectl get rpch -o wide | grep nevermore-config
+# Name shows up as e.g. rp-jx9xw. rpch is cluster-scoped — no -n needed.
+kubectl delete rpch rp-jx9xw
 ```
 
-`kubectl apply` prints one warning line (`last-applied-configuration
-annotation missing`) the first time this is run on a chart-managed
-ConfigMap; it is harmless — the change takes effect either way.
-
-**Do not** `kubectl delete` the `rpch` by hand. When the ConfigMap matches
-the chart template again, Sentry removes the `rpch` automatically within
-a few seconds. Verify with:
-
-```bash
-kubectl -n cpaas-system get rpch -o wide | grep nevermore-config || echo "rpch gone"
-```
-
-Filebeat reloads within ~10 seconds (nevermore may do a rolling restart
+As soon as the `rpch` is gone, Sentry reconciles `nevermore-config` back
+to the chart template — the `multiline:` block disappears from
+`.data.filebeat-log-containers.yml` immediately. Filebeat picks up the
+restored config within ~10 seconds (nevermore may do a rolling restart
 of its pods in the course of reconciling; either way Filebeat ends up on
-the restored config). Records already written to ClickHouse while the
-multi-line rule was active keep their merged shape — the rollback only
-affects new log events.
+the restored config).
+
+Verify:
+
+```bash
+# No multiline left in the CM.
+kubectl -n cpaas-system get cm nevermore-config \
+  -o jsonpath='{.data.filebeat-log-containers\.yml}' | grep -c multiline
+# → 0
+
+# The rpch stays deleted (does not come back).
+kubectl get rpch -o wide | grep nevermore-config || echo "rpch gone"
+```
+
+Records already written to ClickHouse while the multi-line rule was
+active keep their merged shape — the rollback only affects new log
+events.
 
 ## Related
 
