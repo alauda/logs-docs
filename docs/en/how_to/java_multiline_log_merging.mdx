@@ -2,140 +2,161 @@
 weight: 25
 ---
 
-# Enable Global Java Multi-line Log Merging in ACP 4.2
+# Configure Cluster-Wide Multiline Log Merging for Containers
 
-:::warning Global, high-impact change
-This procedure enables **one multi-line rule for every container's stdout in the cluster**.
-Any container that writes a line not starting with a `YYYY-MM-DD HH:MM:SS`
-timestamp (nginx access logs, Python / Go / Node stdout, binary jobs) will have
-its output **buffered and merged** by Filebeat. In our verification run, a pod
-that emitted 450+ non-matching lines produced **zero records in ClickHouse for
-5+ minutes** — the lines sat in Filebeat's in-memory multi-line buffer waiting
-for a timestamped line that never came.
+Use a regular expression to identify the first line of each log event.
+Filebeat can then collect a multiline message, such as a Java stack trace,
+as a single log record with the original line breaks.
 
-Enable this only on clusters where **every workload that writes to stdout
-starts each log event with a timestamp**. Mixed-stack production clusters
-should instead apply a narrower rule to the specific Java workload(s) via a
-custom input — out of scope for this HowTo. Always verify in a staging cluster
-first.
+:::warning Cluster-wide impact and risk of data loss
+The same rule applies to **both standard output (`stdout`) and standard error
+(`stderr`)** for all containers collected by this input across the cluster.
+
+Only enable the rule if it matches every event's first line and none of its
+continuation lines. Otherwise, Filebeat can merge unrelated events or split
+one event into several records. A continuous stream of lines that do not
+match can delay delivery indefinitely.
+
+With `max_lines: 500`, Filebeat keeps at most 500 lines per event, including
+the first line. **Filebeat discards any additional continuation lines.**
+Rolling back the rule cannot recover discarded content.
 :::
 
-ACP 4.2 uses `nevermore` (v4.2.4 at the time of writing) with Filebeat to tail
-container logs. Java stack traces are written as several physical lines, so
-Filebeat must be configured with a multi-line pattern **before** forwarding to
-razor/ClickHouse.
+## Choose a first-line pattern
 
-This HowTo is the ACP 4.2 version of the S2 solution first published for
-ACP 3.12.
+Check consecutive events from each workload in a staging cluster. In this
+example, each event starts with a timestamp. The date and time can be
+separated by a space or by `T`. The same pattern accepts both formats.
 
-## What you edit, and where
-
-The chart ships one ConfigMap `cpaas-system/nevermore-config` that holds
-Filebeat input templates for every category (`containers`, `file`, `system`,
-`systemd`, `audit`, `event`). Nevermore renders each template into
-`/etc/filebeat/<key>.yml` inside its pod on start and whenever the mounted
-ConfigMap changes; Filebeat's `reload.enabled: true` picks up the edits
-within ~10 seconds.
-
-For container stdout the key is `filebeat-log-containers.yml`. **Edit that
-single key in the live ConfigMap** — do not create a second ConfigMap and
-mount it at the same `/nevermore/conf` path. The chart already mounts
-`nevermore-config` at that path (since v3.12.20) and a second ConfigMap at the
-same mount point would collide.
-
-### Upgrade persistence
-
-The ConfigMap is `helm.sh/chart-name=alauda-log-agent`. Hand-editing it
-triggers the platform Sentry controller, which creates a
-`ResourcePatch` (`rpch`) recording the in-place edit. The patch is reapplied
-on every subsequent chart upgrade, so the multi-line rule survives logagent
-version bumps without further action.
-
-## The edit
-
-```bash
-# 1. Dump the current template to a file.
-kubectl -n cpaas-system get cm nevermore-config \
-  -o jsonpath='{.data.filebeat-log-containers\.yml}' \
-  > /tmp/filebeat-log-containers.yml
-
-# 2. Open it and insert the multiline block after the `paths:` entry.
-# vim /tmp/filebeat-log-containers.yml
+```text
+2026-12-17 10:00:00 ERROR request failed
+request_id=42
+reason=timeout
+2026-12-17T10:00:01 INFO retry started
 ```
 
-Your edited file should contain the following block, inserted immediately
-after `    - /var/log/containers/*.log`:
+The first three lines form one record. The fourth line starts a second
+record. If the last line started with `[INFO]` instead of a timestamp,
+Filebeat would append it to the first record.
+
+If your logs use a different first-line marker, adjust `pattern` before
+applying the rule. If no single pattern identifies event boundaries across
+all workloads, do not enable this rule cluster-wide.
+
+## Configure the container input
+
+Edit only the `filebeat-log-containers.yml` key in the existing
+`nevermore-config` ConfigMap. The chart already mounts this ConfigMap at
+`/nevermore/conf`. The commands below assume the logging components run in
+`cpaas-system`. Substitute the actual namespace if it differs.
+
+In an empty directory, save the current template and make a working copy.
+Keep the original for rollback.
+
+```bash
+kubectl -n cpaas-system get cm nevermore-config \
+  -o jsonpath='{.data.filebeat-log-containers\.yml}' \
+  > filebeat-log-containers.original.yml &&
+test -s filebeat-log-containers.original.yml &&
+cp filebeat-log-containers.original.yml filebeat-log-containers.yml
+```
+
+If the working copy is missing or empty, check the namespace and your
+permissions before continuing. In `filebeat-log-containers.yml`, insert
+the following block immediately after `- /var/log/containers/*.log`.
+Align `multiline` with `paths`. If a multiline rule already exists, check
+who manages it before replacing it.
 
 ```yaml
   multiline:
-    # A YYYY-MM-DD HH:MM:SS timestamp starts a new log event.
     pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}'
-    # Lines that do not match are appended to the previous event.
     negate: true
     match: after
-    # After this long with no new matching line, flush the buffered event.
-    flush_timeout: 5s
-    # Cap a single event at this many physical lines to prevent an unbounded
-    # exception from producing a huge record.
+    timeout: 5s
     max_lines: 500
 ```
 
-If your applications write ISO 8601 timestamps such as
-`2026-12-17T11:20:31.123+08:00`, change the pattern to:
+With `negate: true` and `match: after`, Filebeat appends each line that
+does not match `pattern` to the previous event. Filebeat sends the buffered
+event when it reads the next matching first line or when it reads no new
+line for `5s`. Each new continuation line restarts the timeout.
 
-```yaml
-    pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
-```
+Review the changes, then apply the edited template with Python 3 and
+`kubectl`. The patch checks that the live template still matches your
+backup. If the check fails, save a fresh copy and review the intervening
+changes before retrying.
 
 ```bash
-# 3. Apply the edit via a JSON-patch replace.
-NEW=$(python3 -c "import sys,json; print(json.dumps(open('/tmp/filebeat-log-containers.yml').read()))")
-kubectl -n cpaas-system patch cm nevermore-config --type=json \
-  -p "[{\"op\":\"replace\",\"path\":\"/data/filebeat-log-containers.yml\",\"value\":$NEW}]"
+PATCH=$(python3 - <<'PY'
+import json
+from pathlib import Path
+
+key = "/data/filebeat-log-containers.yml"
+original = Path("filebeat-log-containers.original.yml").read_text()
+edited = Path("filebeat-log-containers.yml").read_text()
+if not edited.strip() or edited == original:
+    raise SystemExit("The edited template is empty or unchanged.")
+print(json.dumps([
+    {"op": "test", "path": key, "value": original},
+    {"op": "replace", "path": key, "value": edited}
+]))
+PY
+) && kubectl -n cpaas-system patch cm nevermore-config --type=json -p "$PATCH"
 ```
 
-The output includes a Sentry warning line like:
+When Sentry creates a ResourcePatch (`rpch`), the output includes a warning
+similar to the following.
 
 ```
 Warning: The operation is allowed, and ResourcePatch rp-xxxxx is created
 ```
 
-That `rpch` is the upgrade-persistence record. You can inspect it with
-`kubectl -n cpaas-system get rpch` and `kubectl -n cpaas-system describe rpch rp-xxxxx`.
+Record the patch name for rollback. Sentry reapplies the patch during chart
+upgrades. The patch replaces the entire template, so review it against the
+new template when you upgrade.
+
+If the warning is missing, run `kubectl get rpch -o wide` and check for a
+patch targeting `nevermore-config`. If you cannot identify a patch created
+for this change, do not delete an existing patch. Check how the cluster
+manages the ConfigMap before relying on automatic rollback.
 
 ## Verify the result
 
-1. In a test namespace, deploy a workload that emits a Java stack trace with a
-   timestamp on the first line and one or more plain `    at …` continuation
-   lines.
+If the `nevermore` DaemonSet starts a rolling update, wait for it to finish.
+Use a new, single-container test Pod for each run. Have the container emit
+the four lines in the timestamp example in quick succession.
+If you changed the pattern, use matching first lines for the two events.
 
-2. Wait about one minute. Then query ClickHouse (through any one of the
-   `chi-cpaas-clickhouse-replicated-*-*` pods):
+After the timeout and log delivery, [search the logs](../functions/log.mdx)
+for the test Pod. Expect **two records**. The first should contain the
+error and both detail lines with line breaks preserved. The retry message
+should appear separately. If the record count differs, check which lines
+match the pattern and whether a pause between lines exceeded the timeout.
+If all four lines appear separately, check that the rendered input file
+`/etc/filebeat/filebeat-log-containers.yml` in the `nevermore` Pod on the
+test node contains the rule.
 
-   ```bash
-   kubectl -n cpaas-system exec -c clickhouse \
-     chi-cpaas-clickhouse-replicated-0-0-0 -- \
-     clickhouse-client --query="
-       SELECT timestamp, length(log_data) AS len, log_data
-       FROM observability.log_workload_all
-       WHERE namespace='<your-test-ns>'
-         AND timestamp > now() - INTERVAL 2 MINUTE
-       ORDER BY timestamp DESC
-       LIMIT 10
-       FORMAT Vertical"
-   ```
+If you use ClickHouse, you can also query the records directly. Replace
+`<clickhouse-pod>` with the ClickHouse Pod name, `<test-namespace>` with
+the test namespace, and `<test-pod>` with the test Pod name.
 
-3. Each `ERROR …` event should appear as **one** row whose `log_data` contains
-   the full stack trace with embedded newlines. Before the change, each
-   physical line was its own row.
+```bash
+kubectl -n cpaas-system exec -c clickhouse '<clickhouse-pod>' -- \
+  clickhouse-client --query="
+    SELECT timestamp, log_data
+    FROM observability.log_workload_all
+    WHERE namespace='<test-namespace>'
+      AND pod_name='<test-pod>'
+      AND timestamp > now() - INTERVAL 2 MINUTE
+    ORDER BY timestamp DESC
+    LIMIT 10
+    FORMAT Vertical"
+```
 
-4. You can also open the workload's logs in the ACP console (Logs → Workload
-   view); the exception renders inline with the correct line breaks.
+### Example with a Java stack trace
 
-### Verified sample
-
-Running an emitter that prints the following six physical lines once per
-iteration:
+Only the first line of this stack trace matches the timestamp pattern.
+Filebeat collects all six lines in one record.
 
 ```text
 2026-12-17 04:05:12.000 ERROR processing failed iteration=36
@@ -146,58 +167,37 @@ Caused by: java.sql.SQLException: connection timeout
     at com.mysql.jdbc.Connection.connect(Connection.java:42)
 ```
 
-ACP 4.2 CK (`nevermore v4.2.4`, `logagent v4.2.6`, `logclickhouse v4.2.8`) with
-the rule applied stored each iteration as one `log_workload_all` row of
-`length(log_data) ≈ 450` bytes — all six lines in one record, newlines
-preserved. Without the rule the same iteration landed as six 60-byte rows.
+If every line starts with a matching timestamp, the pattern starts a separate
+record for each line.
 
 ## Rollback
 
-**Delete the ResourcePatch. The ConfigMap reverts by itself.**
-
-The `rpch` created when the Enable step ran stores the full desired
-content of `filebeat-log-containers.yml` (an `op: replace` JSON patch,
-not a diff). While it exists, Sentry reapplies that content whenever the
-ConfigMap drifts from it — so `kubectl apply` / `kubectl edit` on the
-ConfigMap alone will NOT roll back: Sentry re-pins the patched content
-within seconds.
-
-Delete the `rpch` instead:
+While the ResourcePatch exists, Sentry can reapply the rule after you edit
+the ConfigMap. Inspect the patch created for this change. Replace
+`<patch-name>` with the name you recorded when you applied the template.
 
 ```bash
-# Find the rpch that targets nevermore-config.
-kubectl get rpch -o wide | grep nevermore-config
-# Name shows up as e.g. rp-jx9xw. rpch is cluster-scoped — no -n needed.
-kubectl delete rpch rp-jx9xw
+kubectl get rpch '<patch-name>' -o yaml
 ```
 
-As soon as the `rpch` is gone, Sentry reconciles `nevermore-config` back
-to the chart template — the `multiline:` block disappears from
-`.data.filebeat-log-containers.yml` immediately. Filebeat picks up the
-restored config within ~10 seconds (nevermore may do a rolling restart
-of its pods in the course of reconciling; either way Filebeat ends up on
-the restored config).
-
-Verify:
+Delete the patch only if it targets `nevermore-config` in the intended
+namespace and contains only this change. Deleting a shared patch would
+also remove the other changes it manages.
 
 ```bash
-# No multiline left in the CM.
+kubectl delete rpch '<patch-name>'
+```
+
+After Sentry restores the chart template, compare it with your saved copy.
+
+```bash
 kubectl -n cpaas-system get cm nevermore-config \
-  -o jsonpath='{.data.filebeat-log-containers\.yml}' | grep -c multiline
-# → 0
-
-# The rpch stays deleted (does not come back).
-kubectl get rpch -o wide | grep nevermore-config || echo "rpch gone"
+  -o jsonpath='{.data.filebeat-log-containers\.yml}' \
+  > filebeat-log-containers.restored.yml &&
+diff -u filebeat-log-containers.original.yml filebeat-log-containers.restored.yml
 ```
 
-Records already written to ClickHouse while the multi-line rule was
-active keep their merged shape — the rollback only affects new log
-events.
-
-## Related
-
-- 3.12 version of the solution: Confluence "Multi-line Log Merging - Solution S2".
-- The chart does not ship this behavior by default because the matching regex
-  is application-specific; this HowTo covers only the common Java timestamp
-  prefix. Non-Java workloads with different first-line markers need a
-  different `pattern`.
+If the original template is restored, the commands succeed and `diff`
+prints nothing. Investigate any errors or differences before assuming the
+rollback succeeded. Repeat the test with new logs. With the default template,
+the four lines appear as four records. Previously stored records stay unchanged.
