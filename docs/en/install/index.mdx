@@ -9,7 +9,7 @@ This chapter installs the logging stack on a fresh platform. If you are moving a
 The stack has three parts and installs in this order:
 
 1. **Log Essentials** — install **first**, once on the `global` cluster. Publishes the log / event / audit query APIs used by the console and is a hard dependency for the other logging plugins (the Log Collector install blocks if the Log Essentials CRs are not registered yet).
-2. **Log storage** — deploy either ClickHouse or OpenSearch, plus Kafka, then install the Log Storage operator and hand the endpoints to it. This runs on every storage cluster.
+2. **Log storage** — prepare Kafka and one storage backend, then install the Log Storage operator and hand the endpoints to it. The backend may be ClickHouse, OpenSearch, or an external Elasticsearch cluster. This runs on every storage cluster.
 3. **Log Collector** — install the collector Cluster Plugin on every cluster whose logs, events, or audit records must be collected, and point it at the storage cluster.
 
 At the end, the ACP console can query the collected data in **Operations Center** > **Logs**.
@@ -22,13 +22,13 @@ The stack ships as three cluster components — two Cluster Plugins (Log Essenti
 
 | Component | Kind | Where to install | Purpose |
 | --- | --- | --- | --- |
-| **Alauda Container Platform Log Storage Management** | Operator | Every cluster that stores logs | Deploys `log-storage-operator`, which watches `PlatformLogForward` and builds the storage-side data path (aggregate-vector, Razor, schema-migrations) against either ClickHouse or OpenSearch. The backend choice lives in the PLF, not in the operator install form. |
+| **Alauda Container Platform Log Storage Management** | Operator | Every cluster that stores logs | Deploys `log-storage-operator`, which watches `PlatformLogForward` and builds the storage-side data path (aggregate-vector, Razor, and the backend initialization Job) against ClickHouse, OpenSearch, or Elasticsearch. The backend choice lives in the PLF, not in the operator install form. |
 | **Alauda Container Platform Log Collector** | Cluster Plugin | Every cluster whose data must be collected | Deploys the node-level collector (nevermore) and forwards to a nominated storage cluster. |
 | **Alauda Container Platform Log Essentials** | Cluster Plugin | `global` cluster only, once per platform | Publishes the log, event, and audit query APIs used by the console. |
 
-A single storage cluster picks ClickHouse **or** OpenSearch as its backend and serves many collector clusters; a single collector cluster ships to exactly one storage cluster.
+A single storage cluster picks one backend and serves many collector clusters. The backend may be ClickHouse, OpenSearch, or Elasticsearch. A single collector cluster ships to exactly one storage cluster.
 
-**Where to place the storage cluster.** By default, install log storage in every cluster, so that each cluster stores and queries its own logs. If you need to search the logs of several clusters in one place, or you do not want to run a full log storage stack (Kafka plus ClickHouse or OpenSearch) in every cluster, you can point the collectors of several clusters at one storage cluster. In that case:
+**Where to place the storage cluster.** By default, install log storage in every cluster, so that each cluster stores and queries its own logs. If you need to search the logs of several clusters in one place, or you do not want to run a full log storage stack (Kafka plus the selected storage backend) in every cluster, you can point the collectors of several clusters at one storage cluster. In that case:
 
 - If the `global` cluster is deployed with disaster recovery, do not use the primary or the standby `global` cluster as the storage cluster for workload clusters: log data is not replicated between them and would be unavailable after a failover. Each `global` cluster of the pair keeps its own log storage and does not share it with the other `global` cluster. In other cases, the `global` cluster can host the storage cluster.
 - The total log volume sent to one storage cluster must stay within the largest profile in [Log Component Capacity Planning](../architecture/capacity_planning.mdx).
@@ -37,12 +37,12 @@ A single storage cluster picks ClickHouse **or** OpenSearch as its backend and s
 Starting from ACP 4.5, local storage (`LocalVolume`) for Logging components is deprecated. It is still available, but a future release may remove it. For new installations, keep the data of ClickHouse, OpenSearch, and Kafka on a `StorageClass` or `PV`. Local storage is bound to a single node and is not preserved when the node is replaced; on bare-metal clusters whose nodes run Alauda OS, local storage cannot be persisted, so do not use it. Existing installations that use local storage keep working after you upgrade.
 :::
 
-For a side-by-side comparison of ClickHouse and OpenSearch, see [Log Component Selection Guide](../architecture/component_suggestion.mdx).
+For a side-by-side comparison of ClickHouse, OpenSearch, and Elasticsearch, see [Log Component Selection Guide](../architecture/component_suggestion.mdx).
 
 :::warning
 
 - **Upgrading from ACP 4.2 or 4.3 that uses Log Storage for Elasticsearch?** Do not follow this chapter. Follow [Upgrade from Log Storage for Elasticsearch](../upgrade/legacy-elasticsearch.mdx) and [Historical Data Migration](../migration/index.mdx) instead. Applying a fresh `PlatformLogForward` on top of a chart-managed installation collides with the operator's auto-adoption path.
-- **Alauda Container Platform Log Storage for Elasticsearch is not offered on ACP 4.4 and 4.5.** Fresh installs pick ClickHouse or OpenSearch only; there is no Elasticsearch install form to fall back to.
+- **Elasticsearch in ACP 4.4 is an external backend.** Fresh installs use `spec.externalStorage.type: elasticsearch` and an Elasticsearch connection Secret. The operator does not deploy Elasticsearch.
 
 :::
 
@@ -93,11 +93,11 @@ Do this on every cluster that will store logs.
 
 ### 2.1 Prepare the external components
 
-The storage side depends on two external systems: a **Kafka** cluster (mandatory) and a **ClickHouse** or **OpenSearch** cluster (choose one). Prepare them before installing the Log Storage operator.
+The storage side depends on two external systems: a **Kafka** cluster (mandatory) and one storage backend. Prepare Kafka and either a ClickHouse, OpenSearch, or Elasticsearch cluster before installing the Log Storage operator.
 
 #### 2.1.1 Kafka
 
-Kafka buffers records between the collector and the storage backend. Both ClickHouse and OpenSearch backends require it.
+Kafka buffers records between the collector and the storage backend. ClickHouse, OpenSearch, and Elasticsearch backends require it.
 
 | Item | Requirement |
 | --- | --- |
@@ -377,7 +377,7 @@ spec:
 The CR's `metadata.name` is a DNS-safe kebab-case name (`alauda-log-topic`) and `spec.topicName` is the actual name the broker exposes (`ALAUDA_LOG_TOPIC`, uppercase with underscores). Alauda Container Platform Log Collector and the storage operator always read the broker-side name, so the values you paste into the Kafka connection Secret in Section 2.3 must match `spec.topicName`, not `metadata.name`.
 :::
 
-#### 2.1.2 ClickHouse or OpenSearch
+#### 2.1.2 Storage backend
 
 Pick one backend per storage cluster. See [Log Component Selection Guide](../architecture/component_suggestion.mdx) if you have not decided.
 
@@ -388,40 +388,38 @@ Pick one backend per storage cluster. See [Log Component Selection Guide](../arc
 | Version | ClickHouse 24.x or later (baseline: 25.8). |
 | Operator | ClickHouse Operator (altinity/clickhouse-operator v0.20 or later) installed cluster-wide. |
 | Endpoint | HTTP on `:8123` or HTTPS on `:8443`. |
-| Cluster name | Must match `spec.configuration.clusters[0].name` on the `ClickHouseInstallation` and the name the platform uses with `ON CLUSTER`. ACP baseline default: `replicated`. |
-| Database | ACP baseline default: `observability`. Must exist before installing the storage operator. |
-| Account | One account with full DDL/DML permission on the target database. ACP baseline default: `platform-logging`. |
+| Cluster name | Must match the ClickHouse cluster name used by the schema and query path. |
+| Database | ACP baseline default: `observability`. |
+| Account | One account with full DDL/DML permission on the target database. |
 
-**Cluster topology.** Choose one of the profiles below and use the same shards / replicas values when you fill in `PlatformLogForward` in Section 2.4. Setting the `PlatformLogForward` values lower silently leaves shards or replicas unused; setting them higher makes the data path try to reach nodes that do not exist.
-
-| Profile | Shards | Replicas | Total nodes |
-| --- | --- | --- | --- |
-| Single-node evaluation | 1 | 1 | 1 |
-| Three-node HA | 1 | 3 | 3 |
-| Six-node scale-out | 2 | 3 | 6 |
-| Nine-node scale-out | 3 | 3 | 9 |
-
-For component sizing at each profile, see [Log Component Capacity Planning](../architecture/capacity_planning.mdx).
-
-If you already run a ClickHouse cluster, ensure the database and the logging account are provisioned on it. To build a cluster from scratch, see the [Alauda Container Platform ClickHouse documentation](https://docs.alauda.io/clickhouse).
-
+ClickHouse topology and the corresponding `externalStorage.shards` and `.replicas` values are described in the [Log Component Selection Guide](../architecture/component_suggestion.mdx).
 
 ##### OpenSearch
 
 | Item | Requirement |
 | --- | --- |
 | Version | OpenSearch 3.7.0 (tested version). |
-| Operator | opensearch-project/opensearch-operator installed cluster-wide. |
+| Operator | The OpenSearch operator required by your platform installation. |
 | Endpoint | HTTPS on `:9200` (HTTP is supported but not recommended). |
-| Analyzer plugin | `analysis-ik` (an OpenSearch 3.7.0-compatible build) installed on every OpenSearch node. **Required.** The query path defaults to the `ik_smart` analyzer; without the plugin, every keyword or Chinese-content query returns HTTP 400 and the console log page is unusable. |
-| Account | One account with cluster-manage and log-index manage permission. ACP baseline default: `platform-logging`. |
+| Analyzer plugin | `analysis-ik` installed on every OpenSearch node when Chinese tokenization is required by the query path. |
+| Account | One account with permission to manage logging index templates and lifecycle policies. |
 
-If you already run an OpenSearch cluster, ensure `analysis-ik` is installed on every node and the logging account exists. To build a cluster from scratch, follow the Alauda Container Platform OpenSearch product documentation.
+If you already run an OpenSearch cluster, ensure the logging account exists and the required analyzer plugin is installed.
 
+##### Elasticsearch
+
+| Item | Requirement |
+| --- | --- |
+| Version | Elasticsearch 7.17.x or 8.x. Elasticsearch 6.x is not supported by the 4.4 external backend. |
+| Deployment | An existing external Elasticsearch cluster. `log-storage-operator` does not deploy Elasticsearch. |
+| Endpoint | HTTP or HTTPS on the Elasticsearch API port, usually `:9200`. Multiple endpoints may be comma-separated. |
+| Account | One account with permission to manage composable index templates and ILM policies, and to index and query logging data. |
+
+The operator and Razor use the Elasticsearch API for index templates, bulk writes, searches, and ILM. Prepare the cluster before continuing. The supported 4.4 entry point is `spec.externalStorage.type: elasticsearch`.
 
 ### 2.2 Install the Log Storage Operator
 
-**Alauda Container Platform Log Storage Management** is an Operator (package `log-storage-operator`, from the `platform` CatalogSource). Install it through OperatorHub on the storage cluster; it deploys `log-storage-operator` in `cpaas-system`. One Operator covers both ClickHouse and OpenSearch backends; the backend choice is made in the `PlatformLogForward` you create in Section 2.4, not in the Operator install form.
+**Alauda Container Platform Log Storage Management** is an Operator (package `log-storage-operator`, from the `platform` CatalogSource). Install it through OperatorHub on the storage cluster; it deploys `log-storage-operator` in `cpaas-system`. One Operator covers ClickHouse, OpenSearch, and Elasticsearch backends; the backend choice is made in the `PlatformLogForward` you create in Section 2.4, not in the Operator install form.
 
 #### Console
 
@@ -461,7 +459,7 @@ The CSV `PHASE` must be `Succeeded`, and the Deployment `READY` column must show
 
 ### 2.3 Create the connection Secrets
 
-Two Secrets in `cpaas-system` carry the endpoint and credentials for the external stack. `log-storage-operator` reads them by whatever name the `PlatformLogForward` points at through `spec.{externalMessageQueue,externalStorage}.secretRef.name`; the default names shown below (`platform-default-mq-conn`, `platform-default-ch-conn`, `platform-default-os-conn`) are a convention, not an operator contract. Standalone clusters and workload clusters can leave them as-is.
+Connection Secrets in `cpaas-system` carry the endpoint and credentials for Kafka and the selected storage backend. `log-storage-operator` reads them by whatever name the `PlatformLogForward` points at through `spec.{externalMessageQueue,externalStorage}.secretRef.name`; the default names shown below (`platform-default-mq-conn`, `platform-default-ch-conn`, `platform-default-os-conn`, or `platform-default-es-conn`) are a convention, not an operator contract. Standalone clusters and workload clusters can leave them as-is.
 
 :::warning Installing on the standby `global` cluster of a DR pair
 If this install is on the standby side of an active-standby `global` DR pair, rename the Secrets on this side (for example `platform-default-mq-conn-standby` and `platform-default-ch-conn-standby` or `platform-default-os-conn-standby`) and point `PlatformLogForward.spec.{externalMessageQueue,externalStorage}.secretRef.name` at the renamed Secrets. With identical default names on both sides, the Secrets of the primary `global` cluster replicate over etcd-sync and overwrite the standby's, which then authenticates `aggregate-vector` and `razor` against the primary's credentials on failover.
@@ -669,6 +667,35 @@ kubectl apply -f platform-default-os-conn.yaml
 The OpenSearch Secret does not carry a `tls.ca` field. The platform connects to OpenSearch with certificate verification disabled, so a private-CA endpoint needs no CA material here. Use `https://` in `endpoints` and the connection succeeds regardless of the issuer.
 :::
 
+#### 2.3.4 Elasticsearch Secret
+
+Use this section when `spec.externalStorage.type` is `elasticsearch`.
+
+:::warning Edit before you apply
+- `endpoints` is required. Use one or more HTTP(S) URLs and separate multiple endpoints with commas.
+- `username` and `password` must identify an Elasticsearch account that can manage composable index templates and ILM policies and can read and write the logging indices.
+- Elasticsearch 7.17.x and 8.x are supported. Do not use this path with Elasticsearch 6.x.
+:::
+
+  ```yaml
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: platform-default-es-conn
+    namespace: cpaas-system
+  type: Opaque
+  stringData:
+    endpoints: "https://es1.example.com:9200,https://es2.example.com:9200"
+    username: "elastic"
+    password: "<elasticsearch-password>"
+  ```
+
+Apply the Secret:
+
+```bash
+kubectl apply -f platform-default-es-conn.yaml
+```
+
 ### 2.4 Create the PlatformLogForward
 
 `PlatformLogForward` (PLF) is the cluster-scoped CR that `log-storage-operator` watches to build the data path. It is always named `platform-default`, and there is exactly one per storage cluster.
@@ -676,8 +703,8 @@ The OpenSearch Secret does not carry a `tls.ca` field. The platform connects to 
 :::warning Edit before you apply
 Three sections are environment-specific — pick values that match your cluster size before `kubectl apply`:
 
-- **`externalStorage.shards` / `.replicas`** must match the ClickHouse profile you picked in Section 2.1.2. Setting these lower than the ClickHouse topology silently leaves nodes unused; setting them higher makes the data path reach for nodes that do not exist. Single-node evaluation = `1 / 1`; three-node HA = `1 / 3`; six-node scale-out = `2 / 3`; nine-node scale-out = `3 / 3`.
-- **`aggregateVector.replicas`** scales the Kafka→ClickHouse ingest tier. Evaluation = `1`; production = `3` (operator default) and up for high ingest throughput.
+- **`externalStorage.shards` / `.replicas`** apply to ClickHouse topology. They are ignored for OpenSearch and Elasticsearch. For ClickHouse, match the storage profile from Section 2.1.2.
+- **`aggregateVector.replicas`** scales the Kafka-to-storage ingest tier. Evaluation = `1`; production = `3` (operator default) and up for high ingest throughput.
 - **`razor.replicas` and `razor.resources`** scale the query-plane serving razor-api. Example values below are a reasonable per-pod baseline; production sites with heavy query load should raise replicas (3+) and tune the limits for the expected concurrent-query budget.
 
 Apply only after the three sizing choices match your target topology.
@@ -760,6 +787,40 @@ spec:
         memory: 512Mi
 ```
 
+**For Elasticsearch:**
+
+Elasticsearch uses the ES-family sink and ILM. Do not set the legacy `spec.output.type: elasticsearch` field. The supported 4.4 entry point is `externalStorage.type: elasticsearch`, and an external Kafka connection is required.
+
+```yaml
+apiVersion: log.alauda.io/v1alpha1
+kind: PlatformLogForward
+metadata:
+  name: platform-default
+spec:
+  installMode: Fresh
+  externalStorage:
+    type: elasticsearch
+    secretRef:
+      name: platform-default-es-conn
+      namespace: cpaas-system
+  externalMessageQueue:
+    type: kafka
+    secretRef:
+      name: platform-default-mq-conn
+      namespace: cpaas-system
+  aggregateVector:
+    replicas: 1
+  razor:
+    replicas: 1
+    resources:
+      limits:
+        cpu: "4"
+        memory: 2Gi
+      requests:
+        cpu: "1"
+        memory: 512Mi
+```
+
 Save the file as `platform-log-forward.yaml` and apply:
 
 ```bash
@@ -802,7 +863,7 @@ kubectl -n cpaas-system annotate secret platform-default-mq-conn platform-defaul
   log.alauda.io/derived-by=sre-managed --overwrite
 ```
 
-For OpenSearch, replace `platform-default-ch-conn` with `platform-default-os-conn`.
+For OpenSearch, replace `platform-default-ch-conn` with `platform-default-os-conn`. For Elasticsearch, replace it with `platform-default-es-conn`.
 
 If the cluster genuinely holds legacy logging data (`AppRelease/logclickhouse` exists, or PVCs from a previous ACP release are still bound), stop here and follow [Upgrade from Log Storage for Elasticsearch](../upgrade/legacy-elasticsearch.mdx) and [Historical Data Migration](../migration/index.mdx) instead.
 :::
@@ -819,7 +880,7 @@ Install this Cluster Plugin on every cluster whose logs, events, or audit record
 
 | Parameter | Value |
 | --- | --- |
-| **Log Center Plugin** | Set to **Standard**. This is the current data path managed by `log-storage-operator`; it applies to both ClickHouse and OpenSearch backends. The **ClickHouse** and **ElasticSearch** options in the same dropdown belong to the chart-installed stacks from earlier releases; on ACP 4.4 and 4.5 they exist only for upgrading customers whose collector still points at a chart-installed storage cluster. Fresh installs must pick **Standard**. |
+| **Log Center Plugin** | Set to **Standard**. This is the current data path managed by `log-storage-operator`; it applies to ClickHouse, OpenSearch, and external Elasticsearch backends. The **ClickHouse** and **ElasticSearch** options in the same dropdown belong to the chart-installed stacks from earlier releases; on ACP 4.4 and 4.5 they exist only for upgrading customers whose collector still points at a chart-installed storage cluster. Fresh installs must pick **Standard**. |
 | **Storage Cluster Name** | Enter the name of the cluster where `PlatformLogForward/platform-default` is `Ready`. When the collector and the storage are the same cluster, enter that cluster's name. This field is a plain text input in the Standard branch. |
 | **Storage Path** | Absolute path for the collector's local working data. Default `/cpaas/data/nevermore`. On Alauda OS nodes use `/var/cpaas/data/nevermore`. **Cannot be changed after installation.** |
 | **Mount Paths** | Optional. Absolute host paths containing log files the collector must read. |
@@ -931,4 +992,4 @@ Once every Extension above reports installed:
 - Walk the seven-step [How to Verify a Fresh Install of the Logging Stack](./post-install-verification.mdx) checklist to confirm the write path and the read path are both working end to end.
 - If a step fails, jump straight to the matching entry in [Troubleshooting the Logging Stack](../how_to/troubleshooting.mdx).
 - If the `global` cluster is part of an **active/standby disaster-recovery pair**, check [How to Configure etcd-sync Ignore Rules on the Log Storage Cluster](../how_to/dr-custom-etcd-sync-ignore-cm.mdx) before the first etcd-sync pass. Add a custom ConfigMap only when the operator baseline is missing a required ignore-prefix rule.
-- When you eventually retire this install, follow [How to Uninstall the Logging Stack](../how_to/uninstall.mdx). The external ClickHouse (or OpenSearch) cluster, the external Kafka cluster, and the two SRE-authored connection Secrets are outside the Extension lifecycle — that page names the exact commands to reclaim each.
+- When you eventually retire this install, follow [How to Uninstall the Logging Stack](../how_to/uninstall.mdx). The external ClickHouse, OpenSearch, or Elasticsearch cluster, the external Kafka cluster, and the SRE-authored connection Secrets are outside the Extension lifecycle — that page names the exact commands to reclaim each.

@@ -6,7 +6,7 @@ weight: 35
 
 The **`LogForward`** custom resource lets tenants forward the platform's log stream to an external system (Elasticsearch, OpenSearch, Loki, syslog, HTTP, ClickHouse, Kafka, console, or an advanced-sink escape hatch), independently of the platform's built-in storage operator. Each CR reads the platform's Kafka topics and produces one Vector Deployment.
 
-`LogForward` is separate from and does not replace the platform's storage pipeline. Records still land in the storage cluster's ClickHouse or OpenSearch as usual; `LogForward` produces an additional copy.
+`LogForward` is separate from and does not replace the platform's storage pipeline. Records still land in the storage cluster's ClickHouse, OpenSearch, or Elasticsearch as usual; `LogForward` produces an additional copy.
 
 The authoritative CRD source is `api/v1alpha1/logforward_types.go` in `log-storage-operator`. The samples below are trimmed from `config/samples/logforward_*.yaml`.
 

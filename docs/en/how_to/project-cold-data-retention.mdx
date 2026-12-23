@@ -4,16 +4,16 @@ weight: 25
 
 # How to Set the Retention Time of Cold Data for a Project
 
-Use project labels to override the platform-default retention for logs that belong to a specific project.
+Use project labels to override the platform-default retention for logs that belong to a specific project. Hot retention works on ClickHouse, OpenSearch, and Elasticsearch. Cold retention is a ClickHouse S3 feature.
 
-Project overrides currently apply to the **ClickHouse** storage backend with hot / cold tiering enabled. Behavior on OpenSearch is limited (see the note at the end).
+Project overrides apply to the selected backend's hot retention. ClickHouse can additionally move expired hot data to S3 cold storage.
 
 ## Before You Begin
 
 Confirm the target storage cluster:
 
-1. Uses **Alauda Container Platform Log Storage Management** with `PlatformLogForward.spec.externalStorage.type: clickhouse`.
-2. Has hot / cold tiering enabled on `PlatformLogForward`; see [How to Use S3 Storage with ClickHouse](./clickhouse-s3-storage.mdx).
+1. Uses **Alauda Container Platform Log Storage Management** with `PlatformLogForward.spec.externalStorage.type` set to `clickhouse`, `opensearch`, or `elasticsearch`.
+2. For ClickHouse cold retention, has hot / cold tiering enabled on `PlatformLogForward`; see [How to Use S3 Storage with ClickHouse](./clickhouse-s3-storage.mdx).
 3. Is queried by the account you plan to use to edit the target project on the `global` cluster.
 
 ## About Project-Level Retention Settings
@@ -24,8 +24,8 @@ Use the following labels on the `Project` resource:
 
 | Label | Description |
 | --- | --- |
-| `cpaas.io/project.hotDataRetentionDays` | Retention time of hot data kept in active ClickHouse storage, in days. |
-| `cpaas.io/project.coldDataRetentionDays` | Retention time of cold data after it is transferred to S3 cold storage, in days. Set to `0` to keep indefinitely. |
+| `cpaas.io/project.hotDataRetentionDays` | Retention time of hot data, in days. ClickHouse applies it to table TTL, OpenSearch applies it to ISM, and Elasticsearch applies it to ILM. |
+| `cpaas.io/project.coldDataRetentionDays` | Retention time of ClickHouse data after it is transferred to S3 cold storage, in days. Set to `0` to keep indefinitely. This field has no cold-tier meaning on OpenSearch or Elasticsearch. |
 | `cpaas.io/project.logPolicyEnabled` | Enables the project-level log policy. Set to `true`. |
 
 Legacy labels still exist in some environments (`cpaas.io/project.esIndicesKeepDays`, `cpaas.io/project.esPolicyEnabled`), but new configurations should use the labels above.
@@ -57,7 +57,7 @@ The change reaches the storage cluster within a minute through the platform's cr
 ## Label Behavior
 
 - `cpaas.io/project.hotDataRetentionDays`
-  Controls how long the project's hot data remains in active ClickHouse storage before it is moved (with tiering enabled) or deleted (with tiering disabled).
+  Controls how long the project's hot data remains in the selected backend. On ClickHouse it is moved or deleted according to the ClickHouse tiering configuration. On OpenSearch it updates the project's ISM policy. On Elasticsearch it updates the project's ILM policy.
 - `cpaas.io/project.coldDataRetentionDays`
   Controls how long the project's cold data is retained after it has been transferred to S3.
 - `cpaas.io/project.logPolicyEnabled`
@@ -69,16 +69,8 @@ The change reaches the storage cluster within a minute through the platform's cr
 - ACP 4.3, 4.4, and 4.5 use the new labels as the source of truth.
 - If your environment still contains legacy labels such as `cpaas.io/project.esIndicesKeepDays` or `cpaas.io/project.esPolicyEnabled`, prefer the new labels for new configurations.
 
-:::warning Project-level retention does not take effect on OpenSearch
-On the **OpenSearch** storage backend the project-scoped labels above do **not** currently take effect. The operator skips writing `log-policy-config` on the OS backend, and the `razor-api` cron that reconciles the ISM policy only reads the policy, never writes it. As a result:
-
-- `cpaas.io/project.hotDataRetentionDays` — no effect.
-- `cpaas.io/project.coldDataRetentionDays` — no effect (OpenSearch tiered storage is provisioned outside the platform anyway).
-- `cpaas.io/project.logPolicyEnabled` — no effect.
-
-Every project on an OpenSearch storage cluster keeps the platform-default retention. If per-project retention is a compliance requirement, choose the ClickHouse backend, or apply your own ISM policies directly against the OpenSearch cluster.
-
-See [Log Component Selection Guide — Known OpenSearch backend limitations](../architecture/component_suggestion.mdx#known-opensearch-backend-limitations) for the full list of OS-specific caveats.
+:::info ES-family behavior
+On OpenSearch and Elasticsearch, `cpaas.io/project.hotDataRetentionDays` and `cpaas.io/project.logPolicyEnabled` are consumed through `log-policy-config`. Razor creates, updates, and removes the project-specific ISM or ILM policy. `cpaas.io/project.coldDataRetentionDays` remains a ClickHouse S3 setting and is ignored for ES-family cold storage.
 :::
 
 ## Related Topics

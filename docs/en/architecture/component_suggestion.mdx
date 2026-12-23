@@ -1,27 +1,23 @@
 ---
 weight: 30
-sourceSHA: 3ec0c250be447bd6f28860f61de04ddf0a6e4e69186767f8bbc8d209917d284c
 ---
 
 # Log Component Selection Guide
 
-When installing the Logging module on ACP 4.4 and 4.5 you pick one of two storage backends per storage cluster:
+ACP 4.4 supports three storage backends. Select one backend for each storage cluster.
 
-- **ClickHouse** (fresh install via **Alauda Container Platform Log Storage Management**) — recommended for high throughput and cost-sensitive retention.
-- **OpenSearch** (fresh install via **Alauda Container Platform Log Storage Management**) — recommended when Lucene-style query experience matters.
+- **ClickHouse** through **Alauda Container Platform Log Storage Management**. This is a good fit for high ingest throughput, aggregation, and cost-sensitive retention.
+- **OpenSearch** through **Alauda Container Platform Log Storage Management**. This is a good fit for Lucene-style queries, highlighting, and faceted search.
+- **Elasticsearch** through **Alauda Container Platform Log Storage Management**. This is a good fit when an existing Elasticsearch 7.17.x or 8.x service must remain the search backend.
 
-The Operator is the same for both — **Alauda Container Platform Log Storage Management** — and the backend is selected in `PlatformLogForward.spec.externalStorage.type`.
-
-The Elasticsearch backend that earlier releases shipped is **no longer offered on ACP 4.4 and 4.5**. Customers upgrading from ACP 4.2 or 4.3 on Elasticsearch must migrate their data to ClickHouse or OpenSearch as part of the upgrade — see the upgrade guide. The comparison table below still lists Elasticsearch so upgrading customers can weigh a target for the migration.
-
-This page compares the options so you can pick one before you install.
+The operator is the same for all three backends. Set the backend in `PlatformLogForward.spec.externalStorage.type` and provide the corresponding connection Secret. The operator does not deploy an Elasticsearch cluster. Elasticsearch and Kafka must already be available as external services.
 
 :::warning
 
-- Pick one backend per storage cluster. Do not stack ClickHouse and OpenSearch on the same storage cluster.
-- The DevOps product does not currently support archiving Jenkins pipeline execution records into ClickHouse or OpenSearch. If Jenkins pipeline archival is a hard requirement, the ACP 4.4 and 4.5 platforms cannot serve it today; raise this with the platform team before you plan the migration.
-- The ServiceMesh product currently integrates with the Elasticsearch backend only. If ServiceMesh log integration is a hard requirement, the ACP 4.4 and 4.5 platforms cannot serve it today either; raise this with the platform team before you plan the migration.
-- The **ClickHouse** backend does not support IPv6-only or IPv6 dual-stack workload clusters.
+- Pick one backend per storage cluster. Do not configure multiple `externalStorage` backends on the same `PlatformLogForward`.
+- ES-family backends, which include OpenSearch and Elasticsearch, require an external Kafka connection through `spec.externalMessageQueue`.
+- The 4.4 external Elasticsearch path uses `spec.externalStorage.type: elasticsearch`. The legacy chart field `spec.output.type: elasticsearch` belongs to the older chart-managed stack and is rejected for the new path.
+- ClickHouse S3 tiering is an ACP-managed feature. Elasticsearch uses ILM and OpenSearch uses ISM. Neither ES-family backend uses ClickHouse's `coldTTL` or S3 tiered-policy fields.
 
 :::
 
@@ -29,53 +25,52 @@ This page compares the options so you can pick one before you install.
 
 ### ClickHouse
 
-A columnar database for OLAP workloads. Compresses well, aggregates fast, and pairs cleanly with S3 for tiered cold storage. Trade-off: no inverted index, so keyword search is a `LIKE`-style scan.
+A columnar database for OLAP workloads. It compresses well, aggregates quickly, and supports ACP-managed hot and cold retention with S3.
 
 ### OpenSearch
 
-A distributed search engine forked from Elasticsearch. Inverted-index search over log records; strong ad-hoc query experience with keyword highlighting and faceted queries. Trade-off: heavier per-record storage and more CPU for the same ingest volume.
+A distributed search engine with an inverted index. It provides Lucene-style search and uses ISM for index lifecycle management.
 
-### Elasticsearch (upgrade-only reference)
+### Elasticsearch
 
-The Lucene backend used in earlier releases. **Not installable on ACP 4.4 and 4.5**; the row is kept in the comparison below so customers migrating off ACP 4.3 Elasticsearch have a like-for-like reference against the two supported backends.
+A distributed search engine with an inverted index. ACP 4.4 connects to an existing Elasticsearch 7.17.x or 8.x cluster through the same ES-family data path used by OpenSearch. Razor uses Elasticsearch ILM for lifecycle management.
 
 ## Feature comparison
 
-| | **ClickHouse** | **OpenSearch** | **Elasticsearch** (previous release) | Notes |
-| --- | --- | --- | --- | --- |
-| Available for fresh 4.4 install | Yes | Yes | **No** | Elasticsearch remains readable during upgrade; the migration to ClickHouse or OpenSearch is required. |
-| High availability | Yes | Yes | Yes | |
-| Horizontal scalability | Yes | Yes | Yes | |
-| Query experience | Weak (SQL only) | Strong (Lucene DSL) | Strong (Lucene DSL) | OpenSearch and Elasticsearch expose Lucene-style search; ClickHouse offers SQL only. |
-| Resource usage per ingest unit | Low | Medium | High | Rule of thumb: to sustain 20,000 logs/s you need roughly 3 ClickHouse replicas (2C/4G), or an OpenSearch cluster with 3 master + 5 data (2C/4G + 8C/16G), or an Elasticsearch cluster of similar shape. |
-| Ingest throughput per node | High | Medium | Medium | See [Log Component Capacity Planning](./capacity_planning.mdx) for the ACP-tested profiles. |
-| S3 tiered storage | Yes (hot / cold via `PLF.spec.clickhouse.tieredPolicy`) | ISM policy on OpenSearch | ILM policy on Elasticsearch | Only ClickHouse can push cold data to S3 as an ACP-managed feature; OpenSearch and Elasticsearch tiering is a self-managed policy. |
-| Chinese full-text search | Substring match | `analysis-ik` plugin (**required** for ACP OpenSearch) | `analysis-ik` plugin | The OpenSearch install must include `analysis-ik`; without it the platform's log query page returns 400. |
-| Community activity | Growing | Active (Amazon-led fork) | Active (Elastic-led) | |
-| IPv6-only workload clusters | Not supported | Supported | Supported | |
+| | **ClickHouse** | **OpenSearch** | **Elasticsearch** |
+| --- | --- | --- | --- |
+| Available for fresh 4.4 install | Yes | Yes | Yes, external cluster only |
+| High availability | Yes | Yes | Depends on the external cluster |
+| Horizontal scalability | Yes | Yes | Depends on the external cluster |
+| Query experience | SQL and platform query APIs | Lucene-style search | Lucene-style search |
+| Ingest path | Kafka → aggregate-vector → ClickHouse | Kafka → aggregate-vector → OpenSearch | Kafka → aggregate-vector → Elasticsearch |
+| Lifecycle policy | ClickHouse TTL | OpenSearch ISM | Elasticsearch ILM |
+| ACP-managed S3 cold storage | Yes | No | No |
+| Supported backend versions in 4.4 | ClickHouse 24.x or later, baseline 25.8 | OpenSearch 3.7.0, tested baseline | Elasticsearch 7.17.x and 8.x |
+| Operator deploys the backend | Depending on the selected ClickHouse install path | No, prepare OpenSearch separately | No |
 
 ## Recommendations
 
-- **You want the most cost-effective backend for large log volume and can accept SQL-only search.** Install **Alauda Container Platform Log Storage Management** and set `PlatformLogForward.spec.externalStorage.type: clickhouse`. Enable S3 tiered storage if long retention drives your storage bill.
+- Choose **ClickHouse** for high-volume ingestion, aggregation, or ACP-managed S3 cold retention.
+- Choose **OpenSearch** when the search experience is the primary requirement and you can operate an OpenSearch cluster and its ISM policies.
+- Choose **Elasticsearch** when an existing Elasticsearch 7.17.x or 8.x service is a deployment requirement. Configure an external ES connection Secret and an external Kafka connection Secret. The operator runs the ES-family `opensearch-index-init` Job to install index templates and Razor manages ILM policies.
 
-- **You rely on Lucene-style keyword search, highlighting, or faceted queries, or you are already familiar with the Elasticsearch DSL.** Install **Alauda Container Platform Log Storage Management** and set `PlatformLogForward.spec.externalStorage.type: opensearch`. Make sure the `analysis-ik` plugin is installed on every OpenSearch node before you apply the PLF.
+## ES-family retention and project policies
 
-- **You are upgrading from ACP 4.2 or 4.3 on Elasticsearch.** The Elasticsearch backend is not offered on ACP 4.4 and 4.5, so you must migrate. Pick either ClickHouse or OpenSearch above and follow [Upgrade from Log Storage for Elasticsearch](../upgrade/legacy-elasticsearch.mdx) plus [Historical Data Migration](../migration/index.mdx) for the concrete migration path.
+The platform-level and project-level hot retention path is shared by OpenSearch and Elasticsearch. Project labels such as `cpaas.io/project.hotDataRetentionDays` and `cpaas.io/project.logPolicyEnabled` are synchronized into `log-policy-config`. Razor then creates, updates, or removes the backend-specific policy. OpenSearch uses ISM APIs, while Elasticsearch uses ILM APIs.
 
-## Known OpenSearch backend limitations \{#known-opensearch-backend-limitations}
+`cpaas.io/project.coldDataRetentionDays` is a ClickHouse S3 cold-storage setting. It has no cold-tier meaning on OpenSearch or Elasticsearch.
 
-The following behaviors have been observed on the OpenSearch backend in live installations. They are not present on the ClickHouse backend. Weigh them against the "Lucene-style query" upside before choosing OpenSearch for a production workload; if any of them is a blocker, pick ClickHouse.
+## Known ES-family considerations
 
-| Area | What happens on OpenSearch | Impact |
-| --- | --- | --- |
-| Record timestamp | The Kafka source overwrites the record timestamp with the ingest time. Log, event, and audit are all affected. | The timestamp shown in the console equals when the record hit the aggregate-vector pod, not when the application emitted the log. Time-range queries against the origin time (for example "show me what happened 5 minutes before the incident") miss records. |
-| Backpressure on the bulk breaker | The OpenSearch sink has no `retry_partial` for item-level rejections in the shipped default. | On a bulk breaker trip (429 / `rejected_execution_exception`) the whole batch is dropped silently. A live cluster lost ~79k records in one incident. Set `spec.aggregateVector.sinks.opensearch.retryPartial: true` — this is the current baseline default in newer builds, but re-check on the cluster you are about to install. |
-| Project-level retention | The project-scoped log retention override (`cpaas.io/project.hotDataRetentionDays`, `cpaas.io/project.logPolicyEnabled`) does not take effect on OpenSearch. The operator skips `log-policy-config`, and the `razor-api` cron job that reconciles the ISM policy only reads, never writes. | Every project keeps the platform-default retention. If per-project retention is a compliance requirement, do not choose OpenSearch. See [How to Set the Retention Time of Cold Data for a Project](../how_to/project-cold-data-retention.mdx). |
-| Audit topic self-healing | If the audit KafkaTopic is deleted, the OpenSearch data path does not self-heal — audit ingest stops until the topic is re-created and the `aggregate-vector` audit consumer is restarted. | An operator-side incident on the audit topic requires manual intervention. |
-| Index replicas | The composable index template ships with `number_of_replicas: 0` even when the PLF or the template appears to declare `1`. | HA claims for OpenSearch replicas should be verified per-index (`GET /_cat/indices?v`) rather than trusted from the PLF spec. |
+- Elasticsearch and OpenSearch use rolling indices and require index templates to be present before data is written.
+- The storage account must be allowed to manage index templates and lifecycle policies. Elasticsearch requires access to `_index_template` and `_ilm` APIs.
+- Check the external cluster's shard, replica, disk, and heap settings independently. `externalStorage.shards` and `externalStorage.replicas` are ClickHouse topology metadata and do not configure Elasticsearch indices.
+- Use the backend-specific verification commands in [Post-install verification](../install/post-install-verification.mdx) to check templates, policies, and index counts.
 
-These are tracked as separate follow-ups on the operator side and may be closed by a later `log-storage-operator` bump; the list above reflects the state as of 2026-09.
+## Related topics
 
-:::info Diagnosis path
-The symptom that most often surfaces first is "queries return zero when I filter by a time range around the application timestamp." That is the timestamp-overwrite issue above, not a query problem. Compare `SELECT count() FROM ... WHERE timestamp BETWEEN a AND b` with an unbounded `SELECT count()` before you conclude the data is missing.
-:::
+- [Installation](../install/index.mdx)
+- [How to Set the Default Log Retention Time](../how_to/platform-default-log-retention.mdx)
+- [How to Set the Retention Time of Cold Data for a Project](../how_to/project-cold-data-retention.mdx)
+- [Upgrade from the Legacy Elasticsearch Stack](../upgrade/legacy-elasticsearch.mdx)

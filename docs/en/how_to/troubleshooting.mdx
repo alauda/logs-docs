@@ -50,7 +50,7 @@ kubectl get platformlogforward platform-default \
 | `ExternalKafkaContractIncomplete` | The Kafka you provided is incomplete: a required key in `platform-default-mq-conn`, the `RdsKafkaUser` or one of its ACLs, or one of the three `RdsTopic` resources is missing or not `Ready`. The message lists what is missing. | Fix the listed item as in [Installation](../install/index.mdx) § 1.1.1 and § 1.3.1. The operator retries every 30 seconds. |
 | `WaitingForKafkaOperator` | The Alauda Kafka Operator CRDs are not registered yet. | `kubectl get crd \| grep -E 'rdskafka\|kafkatopic\|kafkauser'`. Install or wait for the Kafka operator. |
 | `KafkaTopicsNotReady` | A topic became not `Ready` after the first check, for example while a broker restarts. | `kubectl -n cpaas-system get rdstopic`. It usually clears by itself. |
-| `InstallModeMismatch` | The `installMode` and `output` combination is not valid. | Correct the PLF spec. |
+| `InstallModeMismatch` | The `installMode` and backend combination is not valid. | For the 4.4 Elasticsearch path, use `externalStorage.type: elasticsearch` and an external Kafka connection. Do not use the legacy `output.type: elasticsearch` field. |
 | `RazorPodsNotReady` | The `razor` Deployment has not reached its replica count. | `kubectl -n cpaas-system describe deploy razor` and the pod logs. A common cause is that the storage backend rejects Razor's connection. |
 | `AggregateVectorPodsNotReady` | The `aggregate-vector` Deployment has not reached its replica count. | Look at the init container `wait-for-schema-migrations` first. On ClickHouse it waits for the `schema-migrations` Job to complete. |
 | `AggregateVectorSilentExit` | `aggregate-vector` pods exit without an error. | The message contains the detail; check the pod logs and the Vector configuration. |
@@ -84,6 +84,48 @@ Two upstream failure modes are worth calling out because they have historically 
 **Root cause.** The OpenSearch scenario has no schema-migrations Job (there is no relational schema to migrate). The initContainer should short-circuit on the OpenSearch branch. Older operator images had the initContainer hard-coded to wait for ClickHouse-style schema-migrations Job to reach `Complete`, and would wait forever on OpenSearch.
 
 **Fix.** Bump the operator to the version that adds the OpenSearch branch to `opensearchinit` and the aggvec startup gate (Bug 167).
+
+## Elasticsearch connection fails with 401 or 403
+
+**Symptom.** `opensearch-index-init`, `razor`, or `aggregate-vector` logs show HTTP 401 or 403 when the PLF uses `externalStorage.type: elasticsearch`.
+
+**Root cause.** The account in the Secret referenced by `spec.externalStorage.secretRef` cannot access the Elasticsearch APIs required by the data path. The account must be able to read and write logging indices, manage composable index templates, and manage ILM policies.
+
+**Fix.** Verify the Secret keys and permissions:
+
+```bash
+kubectl -n cpaas-system get secret platform-default-es-conn \
+  -o jsonpath='{.data.endpoints}{"\n"}{.data.username}{"\n"}'
+curl -sk -u "$ES_USER:$ES_PASSWORD" "$ES/_cluster/health?pretty"
+curl -sk -u "$ES_USER:$ES_PASSWORD" "$ES/_index_template/audit"
+curl -sk -u "$ES_USER:$ES_PASSWORD" "$ES/_ilm/policy/audit"
+```
+
+The endpoint must be an Elasticsearch 7.17.x or 8.x API endpoint. After correcting the Secret, wait for the operator to roll the data-plane pods and rerun the `opensearch-index-init` Job if it has already failed.
+
+## Elasticsearch template or ILM policy is missing
+
+**Symptom.** The external Elasticsearch cluster is reachable, but `_index_template/audit` or `_ilm/policy/audit` returns 404. Log and event indices may have dynamic mappings or no retention.
+
+**Root cause.** The ES-family initialization Job did not complete, or the endpoint in the storage Secret points to a proxy that does not forward the required APIs.
+
+**Fix.** Inspect the Job and operator status:
+
+```bash
+kubectl -n cpaas-system get job opensearch-index-init -o wide
+kubectl -n cpaas-system logs job/opensearch-index-init
+kubectl -n cpaas-system get platformlogforward platform-default -o jsonpath='{.status.conditions}' | jq
+```
+
+Check that the proxy allows `PUT /_index_template/<name>` and `PUT /_ilm/policy/<name>`. The job is idempotent and can be retried after the endpoint or permission issue is fixed.
+
+## Elasticsearch bulk writes return 429 or 503
+
+**Symptom.** `aggregate-vector` logs contain `es_rejected_execution_exception`, bulk HTTP 429, or temporary 503 responses, and Kafka lag grows.
+
+**Root cause.** The external Elasticsearch cluster is applying backpressure, often because the bulk request is too large or the cluster is under heap, disk, or shard pressure.
+
+**Fix.** Check cluster health, disk, and thread-pool rejection counters. Lower `spec.aggregateVector.sinks.opensearch.batchMaxBytes`, keep `retryPartial: true`, and allow the existing retry window to drain Kafka after the cluster recovers. Scale the external Elasticsearch data nodes or adjust shard allocation when the cluster remains saturated.
 
 ## PLF is `Ready` but nothing writes to storage
 
@@ -141,13 +183,20 @@ Common causes, in order of likelihood:
 
 **Fix.** Pick up razor `v4.4.4` or newer.
 
-## OpenSearch project-scoped retention is ignored
+## Project-scoped retention does not change on an ES-family backend
 
-**Symptom.** A tenant sets project-level retention via `cpaas.io/project.hotDataRetentionDays` and `cpaas.io/project.logPolicyEnabled` annotations. The setting has no effect on the OpenSearch backend; every project keeps the platform-default retention.
+**Symptom.** A tenant sets project-level retention via `cpaas.io/project.hotDataRetentionDays` and `cpaas.io/project.logPolicyEnabled`, but the project policy is not visible on OpenSearch or Elasticsearch.
 
-**Root cause.** By design: the operator's OpenSearch branch does not emit `log-policy-config`, and the razor-api cron that reconciles the ISM policy on OpenSearch only reads it, never writes it. See [OpenSearch backend limitations](../architecture/component_suggestion.mdx#known-opensearch-backend-limitations).
+**Root cause.** The project labels are not reaching `log-policy-config`, or Razor cannot update the backend policy. Current 4.4 operator and Razor builds create or update `log-policy-config` for ES-family backends. OpenSearch uses ISM and Elasticsearch uses ILM.
 
-**Fix.** If per-project retention is a compliance requirement, choose the ClickHouse backend. There is no configuration knob that flips OpenSearch to honour project-level retention today.
+**Fix.** Confirm the labels and ConfigMap first:
+
+```bash
+kubectl get project <project-name> -o jsonpath='{.metadata.labels}' | jq
+kubectl -n cpaas-system get cm log-policy-config -o yaml
+```
+
+Then check the matching backend policy. For Elasticsearch, use `GET /_ilm/policy/log-project-<project-name>`. For OpenSearch, use the corresponding ISM policy endpoint. If the ConfigMap is correct but the policy is missing, inspect Razor's retention loop logs and the backend permissions.
 
 ## Diagnostic entry points \{#diagnostic-entry-points}
 
@@ -156,6 +205,6 @@ When a symptom does not match anything above, walk the pipeline from the collect
 1. `nevermore` on the collection cluster: `kubectl -n cpaas-system logs -l app.kubernetes.io/name=nevermore --tail=200`. Look for VRL / target.json errors or "buffer full" messages.
 2. Kafka: `kubectl -n cpaas-system get rdstopic` — verify the three log topics exist and are `Ready`. For offsets and consumer lag, use the Kafka client described in [How to Pause Log Writes While Expanding ClickHouse Storage](./clickhouse-expand-storage.mdx).
 3. `aggregate-vector` on the storage cluster: `kubectl -n cpaas-system logs -l app.kubernetes.io/name=aggregate-vector --tail=200`. Look for the kafka source's per-topic status and any sink 4xx/5xx.
-4. Storage backend: `SELECT count() FROM <log_data>` on ClickHouse or `GET _cat/indices` on OpenSearch. Compare with an unbounded time range vs. a bounded one; a large gap between the two is the timestamp-overwrite symptom on OpenSearch (see [OpenSearch backend limitations](../architecture/component_suggestion.mdx#known-opensearch-backend-limitations)).
+4. Storage backend: `SELECT count() FROM <log_data>` on ClickHouse or `GET _cat/indices` on OpenSearch or Elasticsearch. Compare an unbounded count with a bounded time range before concluding that records are missing.
 5. `razor` on the storage cluster: `kubectl -n cpaas-system logs -l app.kubernetes.io/name=razor --tail=200`. 401s here are the token-sync issue above.
 6. `razor-api` on the `global` cluster: `kubectl -n cpaas-system logs -l service_name=razor-api --tail=200`. `parseDatabase` misidentifying the backend (`log-clickhouse` vs `log-opensearch`) will show up as SQL errors against the wrong dialect.
