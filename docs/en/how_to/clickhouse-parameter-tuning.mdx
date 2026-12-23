@@ -1,0 +1,320 @@
+---
+weight: 35
+---
+
+# How to Tune ClickHouse Parameters for Logging
+
+Use this procedure when background merges and system logging compete for CPU and memory in **Alauda Container Platform Log Storage for ClickHouse**. The example limits background merge concurrency, reduces diagnostic logging, and sets a three-day retention period for new entries in `system.text_log`. It leaves the retention policies for application logs unchanged.
+
+Edit the `ClickHouseInstallation` (CHI) so that the ClickHouse Operator can generate the configuration for each replica. For a Helm-managed CHI, Sentry can record your changes in a `ResourcePatch` (RPCH) and apply them again during a Chart resync.
+
+:::warning
+The example assumes a limit of 4 CPU cores and 8 GiB of memory per Pod. It leaves node-level Transparent Huge Pages (THP) settings unchanged. Test the values against your ClickHouse version and workload. Fewer merge threads can increase the backlog of unmerged parts, and disabling profiling reduces the diagnostic data available for troubleshooting. Schedule the change and rollback for a maintenance window because each can trigger a rolling restart.
+:::
+
+## Before You Begin
+
+Use a user account with permission to patch the CHI, inspect cluster-scoped ResourcePatch objects, and run commands in ClickHouse Pods. Sentry skips updates from identities that start with `system:`, including Kubernetes service accounts.
+
+Check the storage cluster, Helm release labels, Pod health, and existing patches.
+
+```bash
+kubectl config current-context
+kubectl -n cpaas-system get chi cpaas-clickhouse --show-labels
+kubectl -n cpaas-system get pods -l service_name=cpaas-clickhouse -o wide
+kubectl get rpch -o custom-columns='NAME:.metadata.name,RELEASE:.spec.release,KIND:.spec.target.kind,NAMESPACE:.spec.target.namespace,TARGET:.spec.target.name,STATE:.status.phase'
+```
+
+Confirm that all replicas are Ready and the CHI has the labels `helm.sh/release-name=logclickhouse` and `helm.sh/release-namespace=cpaas-system`. Save the CHI in a private directory because it can contain credentials. Run the remaining steps in the same shell.
+
+```bash
+umask 077
+workdir=$(mktemp -d)
+kubectl -n cpaas-system get chi cpaas-clickhouse -o yaml > "$workdir/chi-before.yaml"
+echo "$workdir"
+```
+
+If an RPCH already targets this CHI, save it with `kubectl get rpch NAME -o yaml > "$workdir/rpch-before.yaml"`. Replace `NAME` with the existing patch name. Review its `spec.jsonPatch` before continuing. Sentry can update that same RPCH when you change the CHI.
+
+## Prepare the CHI Merge Patch
+
+Save the following YAML as `$workdir/tuning.yaml`. The 1 GiB limit on merge and mutation memory is a soft limit. The 2 GiB setting limits the total size of parts selected for a merge when the pool has sufficient free space.
+
+Set all three `number_of_free_entries_in_pool_*` thresholds together with `background_pool_size`. ClickHouse can reject inconsistent settings at startup.
+
+```yaml
+spec:
+  configuration:
+    files:
+      config.d/z-disable-trace-log.xml: |
+        <clickhouse>
+            <trace_log remove="1"/>
+        </clickhouse>
+    profiles:
+      admin/query_profiler_cpu_time_period_ns: "0"
+      admin/query_profiler_real_time_period_ns: "0"
+      default/query_profiler_cpu_time_period_ns: "0"
+      default/query_profiler_real_time_period_ns: "0"
+    settings:
+      background_pool_size: 4
+      global_profiler_cpu_time_period_ns: "0"
+      global_profiler_real_time_period_ns: "0"
+      merge_tree/enable_vertical_merge_algorithm: 1
+      merge_tree/max_bytes_to_merge_at_max_space_in_pool: 2147483648
+      merge_tree/merge_max_block_size: 1024
+      merge_tree/number_of_free_entries_in_pool_to_execute_mutation: 4
+      merge_tree/number_of_free_entries_in_pool_to_execute_optimize_entire_partition: 4
+      merge_tree/number_of_free_entries_in_pool_to_lower_max_size_of_merge: 4
+      merges_mutations_memory_usage_soft_limit: 1073741824
+      metric_log/collect_interval_milliseconds: 5000
+      text_log/database: system
+      text_log/flush_interval_milliseconds: 7500
+      text_log/level: warning
+      text_log/table: text_log
+      text_log/ttl: "event_date + INTERVAL 3 DAY DELETE"
+      trace_log/database: null
+      trace_log/table: null
+      trace_log/ttl: null
+```
+
+The three `trace_log` values are explicitly set to `null`. In a Kubernetes merge patch, `null` removes an existing map key. The `z-disable-trace-log.xml` file also removes the generated `trace_log` configuration from ClickHouse.
+
+The merge patch preserves unlisted keys, including `config.d/90-storage.xml` for S3, existing profile settings, and the retention periods for `metric_log` and `asynchronous_metric_log`.
+
+## Apply the Patch
+
+Apply the merge patch to the CHI.
+
+```bash
+kubectl -n cpaas-system patch chi cpaas-clickhouse \
+  --type=merge \
+  --patch-file="$workdir/tuning.yaml"
+```
+
+The admission response can include a message like this.
+
+```text
+The operation is allowed, and ResourcePatch rp-xxxxx is created
+```
+
+Use the returned name in place of `rp-xxxxx` throughout this guide. If you receive no message, repeat the RPCH listing above. Inspect the patch for this CHI.
+
+```bash
+kubectl get rpch rp-xxxxx -o yaml
+```
+
+Check the release and target against this example.
+
+```yaml
+spec:
+  release: cpaas-system/logclickhouse
+  target:
+    kind: ClickHouseInstallation
+    namespace: cpaas-system
+    name: cpaas-clickhouse
+```
+
+Confirm that the RPCH is `Active` and its `spec.jsonPatch` covers your changes under `/spec/configuration`.
+
+```bash
+kubectl get rpch rp-xxxxx \
+  -o custom-columns='NAME:.metadata.name,STATE:.status.phase,RELEASE:.spec.release,TARGET:.spec.target.name'
+```
+
+:::tip
+No `skip-sync` annotation is needed. If the RPCH is missing or does not contain your changes, check your user identity, the Helm release labels, and the Sentry webhook. The settings may revert at the next resync.
+:::
+
+## Wait for the ClickHouse Rollout
+
+Watch the ClickHouse Pods as the Operator applies the new configuration. Press **Ctrl+C** when all replicas are Ready, then confirm that the CHI reports `Completed`. Investigate any repeated restarts before proceeding.
+
+```bash
+kubectl -n cpaas-system get pods -l service_name=cpaas-clickhouse -w
+kubectl -n cpaas-system get chi cpaas-clickhouse
+```
+
+## Verify the Effective Configuration
+
+Run the checks on every replica. Set `POD` to each ClickHouse server Pod name from the preceding step. The SQL below checks the query profiler for the current session.
+
+```bash
+POD=chi-cpaas-clickhouse-replicated-0-0-0
+kubectl -n cpaas-system exec "$POD" -c clickhouse -- clickhouse-client -q "
+SELECT name, value
+FROM system.server_settings
+WHERE name IN ('background_pool_size', 'merges_mutations_memory_usage_soft_limit',
+               'global_profiler_cpu_time_period_ns', 'global_profiler_real_time_period_ns');
+
+SELECT name, value
+FROM system.settings
+WHERE name LIKE 'query_profiler%period_ns';
+
+SELECT name, value
+FROM system.merge_tree_settings
+WHERE name LIKE 'number_of_free_entries_in_pool_%'
+   OR name IN (
+     'merge_max_block_size',
+     'max_bytes_to_merge_at_max_space_in_pool',
+     'enable_vertical_merge_algorithm'
+   );
+
+SELECT name,
+       if(position(create_table_query, 'TTL') > 0,
+          extract(create_table_query, 'TTL [^\\n]+'),
+          'no TTL') AS ttl
+FROM system.tables
+WHERE database = 'system'
+  AND (startsWith(name, 'text_log') OR startsWith(name, 'trace_log'));
+
+SELECT count() AS merge_mutate_threads
+FROM system.stack_trace
+WHERE thread_name = 'MergeMutate';
+"
+```
+
+Check the merged server and profile configuration on the same replica. The output should show no active `<trace_log>` section. The query profiler periods should be zero under both `admin` and `default`.
+
+```bash
+kubectl -n cpaas-system exec "$POD" -c clickhouse -- \
+  awk '/<trace_log>/{print}
+       /<(text_log|metric_log)>/{show=1}
+       show && /<(text_log|metric_log|level|ttl|flush_interval_milliseconds|collect_interval_milliseconds)>/{print}
+       /<\/(text_log|metric_log)>/{show=0}' /var/lib/clickhouse/preprocessed_configs/config.xml
+kubectl -n cpaas-system exec "$POD" -c clickhouse -- \
+  awk '/<(admin|default)>/{profile=$1}
+       /<\/(admin|default)>/{profile=""}
+       profile && /<query_profiler_(cpu|real)_time_period_ns>/{print profile, $0}' \
+  /var/lib/clickhouse/preprocessed_configs/users.xml
+```
+
+Compare the results with the example values.
+
+| Parameter | Expected value |
+| --- | --- |
+| `background_pool_size` | `4` |
+| `merges_mutations_memory_usage_soft_limit` | `1073741824` |
+| `merge_tree/merge_max_block_size` | `1024` |
+| `merge_tree/max_bytes_to_merge_at_max_space_in_pool` | `2147483648` |
+| `merge_tree/number_of_free_entries_in_pool_to_execute_mutation` | `4` |
+| `merge_tree/number_of_free_entries_in_pool_to_lower_max_size_of_merge` | `4` |
+| `merge_tree/number_of_free_entries_in_pool_to_execute_optimize_entire_partition` | `4` |
+| `text_log/level` | `warning` |
+| `text_log/flush_interval_milliseconds` | `7500` |
+| `text_log/ttl` | `event_date + INTERVAL 3 DAY DELETE` |
+| `metric_log/collect_interval_milliseconds` | `5000` |
+| `merge_tree/enable_vertical_merge_algorithm` | `1` |
+| Global profiler periods and query profiler periods for `admin` and `default` | `0` |
+
+Check the health of the replicated tables on each Pod.
+
+```bash
+kubectl -n cpaas-system exec "$POD" -c clickhouse -- clickhouse-client -q "
+SELECT
+  count() AS replicated_tables,
+  min(active_replicas) AS min_active_replicas,
+  sum(is_readonly) AS readonly_replicas,
+  sum(is_session_expired) AS expired_sessions,
+  max(absolute_delay) AS max_replication_delay
+FROM system.replicas;
+"
+```
+
+Expect zero read-only replicas and expired sessions. Check that `min_active_replicas` matches the configured replica count and that any replication delay returns to its normal range.
+
+## Confirm Persistence During Chart Synchronization
+
+Run these commands before and after the next scheduled Chart resync.
+
+```bash
+kubectl -n cpaas-system get apprelease logclickhouse
+kubectl -n cpaas-system get apprelease logclickhouse \
+  -o jsonpath='{range .status.charts.*}{.releaseName}{" "}{.conditions[?(@.type=="Sync")].status}{" "}{.conditions[?(@.type=="Sync")].lastUpdateTime}{" "}{.conditions[?(@.type=="Sync")].message}{"\n"}{end}'
+kubectl get rpch rp-xxxxx \
+  -o custom-columns='NAME:.metadata.name,STATE:.status.phase,RELEASE:.spec.release,TARGET:.spec.target.name'
+```
+
+Verify that the following conditions hold after the resync.
+
+- The `logclickhouse` Chart Sync condition is `True` and its message reports a successful sync.
+- The AppRelease Health condition is `True`.
+- The RPCH still targets `cpaas-system/cpaas-clickhouse`.
+- The CHI configuration and effective ClickHouse values are unchanged.
+- All ClickHouse replicas are Ready.
+
+Check that `lastUpdateTime` advanced for `logclickhouse` itself. The Operator Chart can synchronize separately.
+
+:::warning
+A Chart upgrade can change the fields that the RPCH targets. Review the patch and verify the runtime values again after an upgrade.
+:::
+
+## Roll Back the Tuning
+
+The safest rollback depends on whether the RPCH contains only your change.
+
+### Remove a Dedicated RPCH
+
+Use this option only if the RPCH was created for this change and you have confirmed that all recorded changes can be reverted. Sentry can record additional differences from the Chart, including `/status` and `/metadata/finalizers`. Review the patch again before deleting it.
+
+```bash
+kubectl get rpch rp-xxxxx -o yaml
+```
+
+If the review confirms that you can revert all changes, delete the dedicated RPCH. Sentry reapplies the Helm Chart manifest.
+
+```bash
+kubectl delete rpch rp-xxxxx
+kubectl -n cpaas-system get chi cpaas-clickhouse -w
+```
+
+### Restore Selected Keys
+
+If an RPCH existed before tuning or contains other changes, keep it. Prepare `$workdir/rollback.yaml` from `$workdir/chi-before.yaml`. For each key in the tuning patch, restore its previous value, using `null` only for keys that were absent. Check for changes made by other administrators since the backup.
+
+The example below assumes the original CHI had the three `trace_log` settings shown and none of the other tuning keys. Adapt it to your backup before applying it. If the original CHI had no `files` map and the only current entry is `config.d/z-disable-trace-log.xml`, use `files: null` to remove the entire map. Keep the per-file removal below if other files exist.
+
+```yaml
+spec:
+  configuration:
+    files:
+      config.d/z-disable-trace-log.xml: null
+    profiles:
+      admin/query_profiler_cpu_time_period_ns: null
+      admin/query_profiler_real_time_period_ns: null
+      default/query_profiler_cpu_time_period_ns: null
+      default/query_profiler_real_time_period_ns: null
+    settings:
+      background_pool_size: null
+      global_profiler_cpu_time_period_ns: null
+      global_profiler_real_time_period_ns: null
+      merge_tree/enable_vertical_merge_algorithm: null
+      merge_tree/max_bytes_to_merge_at_max_space_in_pool: null
+      merge_tree/merge_max_block_size: null
+      merge_tree/number_of_free_entries_in_pool_to_execute_mutation: null
+      merge_tree/number_of_free_entries_in_pool_to_execute_optimize_entire_partition: null
+      merge_tree/number_of_free_entries_in_pool_to_lower_max_size_of_merge: null
+      merges_mutations_memory_usage_soft_limit: null
+      metric_log/collect_interval_milliseconds: null
+      text_log/database: null
+      text_log/flush_interval_milliseconds: null
+      text_log/level: null
+      text_log/table: null
+      text_log/ttl: null
+      trace_log/database: system
+      trace_log/table: trace_log
+      trace_log/ttl: "event_date + INTERVAL 7 DAY DELETE"
+```
+
+Apply the reviewed rollback patch.
+
+```bash
+kubectl -n cpaas-system patch chi cpaas-clickhouse \
+  --type=merge --patch-file="$workdir/rollback.yaml"
+```
+
+After either rollback, wait for the rollout to finish. Compare the CHI with your backup, verify any remaining RPCH overrides, and repeat the runtime and replica checks.
+
+## Historical System Logs
+
+- Changing `text_log` TTL does not retroactively add a TTL to historical system tables. A rollout can leave rotated tables such as `system.text_log_0` or `system.text_log_1`. Do not truncate or drop system log tables as part of this parameter change.
+- Removing `trace_log` from the generated configuration does not automatically delete historical `system.trace_log` data.
