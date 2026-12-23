@@ -13,7 +13,7 @@ sourceSHA: a6fa96d9a58d9a3986d59ee6c63540d1f62d9e23d27d6a885090189bab05ff2b
 **Description**: A single-binary agent used by ACP Logging in two distinct roles:
 
 - Inside every `nevermore` pod on a collector cluster, as the local pipeline that watches log files, applies transformations, and pushes to the storage cluster.
-- As a **Deployment** named `aggregate-vector` on every storage cluster, where it consumes from Kafka, applies routing / reshaping (Vector Remap Language, VRL), and writes to ClickHouse or OpenSearch.
+- As a **Deployment** named `aggregate-vector` on every storage cluster, where it consumes from Kafka, applies routing / reshaping (Vector Remap Language, VRL), and writes to ClickHouse, OpenSearch, or Elasticsearch.
 
 ### Kafka
 
@@ -32,8 +32,8 @@ sourceSHA: a6fa96d9a58d9a3986d59ee6c63540d1f62d9e23d27d6a885090189bab05ff2b
 
 ### Elasticsearch
 
-**Positioning**: Distributed search and analytics engine (previous backend, no longer offered on ACP 4.4 and 4.5)
-**Description**: The Lucene-based backend used by ACP Logging in earlier releases. **Fresh installs on ACP 4.4 and 4.5 cannot choose Elasticsearch.** Customers upgrading from ACP 4.2 or 4.3 on the Elasticsearch backend must switch to ClickHouse or OpenSearch as part of the upgrade — see the upgrade guide for the migration path.
+**Positioning**: Distributed search and analytics engine
+**Description**: The Lucene-based backend supported by ACP 4.4 through an external Elasticsearch cluster. Configure `PlatformLogForward.spec.externalStorage.type: elasticsearch` and provide an Elasticsearch connection Secret plus an external Kafka connection. ACP 4.4 supports Elasticsearch 7.17.x and 8.x. The operator does not deploy or manage the Elasticsearch cluster.
 
 ## ACP Logging Components
 
@@ -45,17 +45,17 @@ sourceSHA: a6fa96d9a58d9a3986d59ee6c63540d1f62d9e23d27d6a885090189bab05ff2b
 ### log-storage-operator
 
 **Positioning**: Kubernetes operator that runs the storage-side data path
-**Description**: Installed by the **Alauda Container Platform Log Storage Management** operator (one operator, covers both ClickHouse and OpenSearch backends). Watches `PlatformLogForward` and derives everything the storage side needs: the `aggregate-vector` Deployment, the `razor` Deployment, the one-shot `schema-migrations` Job, RBAC, and side resources (Feature/log-center, log policy ConfigMaps). SRE builds the external ClickHouse / OpenSearch / Kafka cluster; the operator only consumes their endpoints through the connection Secrets. The backend choice lives in `PlatformLogForward.spec.externalStorage.type`, not in the operator install form.
+**Description**: Installed by the **Alauda Container Platform Log Storage Management** operator. Watches `PlatformLogForward` and derives everything the storage side needs: the `aggregate-vector` Deployment, the `razor` Deployment, the backend initialization Job, RBAC, and side resources (Feature/log-center, log policy ConfigMaps). SRE builds the external ClickHouse, OpenSearch, Elasticsearch, and Kafka clusters; the operator consumes their endpoints through connection Secrets. The backend choice lives in `PlatformLogForward.spec.externalStorage.type`, not in the operator install form.
 
 ### Razor
 
 **Positioning**: Log ingest and authentication service
-**Description**: The storage-side HTTP endpoint that `nevermore` pushes to. Razor authenticates every request against the platform, then produces the records into Kafka. Deployed as a stateless Deployment (was a StatefulSet with a Vector sidecar in earlier releases). Also serves as the query proxy that reads from ClickHouse for the platform's log query APIs.
+**Description**: The storage-side HTTP endpoint that `nevermore` pushes to. Razor authenticates every request against the platform, then produces the records into Kafka. Deployed as a stateless Deployment (was a StatefulSet with a Vector sidecar in earlier releases). It also serves as the query proxy that reads from the configured ClickHouse or ES-family backend for the platform's log query APIs.
 
 ### aggregate-vector
 
 **Positioning**: Kafka-to-storage sink Deployment
-**Description**: The Vector Deployment that consumes from the three Kafka topics (`ALAUDA_LOG_TOPIC`, `ALAUDA_EVENT_TOPIC`, `ALAUDA_AUDIT_TOPIC`), applies VRL transforms to shape records for the chosen backend, and writes into ClickHouse or OpenSearch. Replaces the per-pod Vector sidecar used in ACP 4.3 for ClickHouse and takes over the role that Lanaya used to play for Elasticsearch.
+**Description**: The Vector Deployment that consumes from the three Kafka topics (`ALAUDA_LOG_TOPIC`, `ALAUDA_EVENT_TOPIC`, `ALAUDA_AUDIT_TOPIC`), applies VRL transforms to shape records for the chosen backend, and writes into ClickHouse, OpenSearch, or Elasticsearch. It replaces the per-pod Vector sidecar used in ACP 4.3 and the old Lanaya ingest path used by the legacy Elasticsearch chart.
 
 ### razor-api
 
@@ -66,7 +66,7 @@ sourceSHA: a6fa96d9a58d9a3986d59ee6c63540d1f62d9e23d27d6a885090189bab05ff2b
 
 ### PlatformLogForward (PLF)
 
-**Description**: The cluster-scoped CR that describes the storage side of a Logging installation. Always named `platform-default`; there is exactly one per storage cluster. Its `spec.externalStorage` names the ClickHouse or OpenSearch endpoint (via a connection Secret), `spec.externalMessageQueue` names the Kafka endpoint (via a connection Secret), and optional fields cover retention (`spec.clickhouse.ttl`), tiered storage (`spec.clickhouse.tieredPolicy` / `spec.clickhouse.coldTTL`), and component sizing (`spec.aggregateVector.replicas`, `spec.razor.replicas`). `log-storage-operator` watches this CR and builds the storage-side workloads from it.
+**Description**: The cluster-scoped CR that describes the storage side of a Logging installation. Always named `platform-default`; there is exactly one per storage cluster. Its `spec.externalStorage` names the ClickHouse, OpenSearch, or Elasticsearch endpoint through a connection Secret, and `spec.externalMessageQueue` names the Kafka endpoint through a connection Secret. Optional fields cover ClickHouse retention and tiered storage, plus component sizing. `log-storage-operator` watches this CR and builds the storage-side workloads from it.
 
 ### LogForward (LF)
 
@@ -80,13 +80,13 @@ sourceSHA: a6fa96d9a58d9a3986d59ee6c63540d1f62d9e23d27d6a885090189bab05ff2b
 
 - **Collection**: `nevermore` on every collector node reads container logs, host files, events, and audit records.
 - **Ingest & Buffering**: `nevermore` pushes to Razor over HTTP; Razor authenticates and produces into Kafka.
-- **Storage**: `aggregate-vector` consumes from Kafka and writes into ClickHouse or OpenSearch.
+- **Storage**: `aggregate-vector` consumes from Kafka and writes into ClickHouse, OpenSearch, or Elasticsearch.
 
 The Kafka buffer is mandatory for both backends; the direct-write and buffer-mode split from earlier releases no longer applies.
 
 ### Index (OpenSearch / Elasticsearch)
 
-**Description**: The logical data partitioning unit in OpenSearch and Elasticsearch, analogous to a table in a relational database. Supports time-based rolling index creation (for example `log-workload-2026.03.05`) and automated tiered lifecycle via Index State Management (ISM) on OpenSearch or Index Lifecycle Management (ILM) on Elasticsearch.
+**Description**: The logical data partitioning unit in OpenSearch and Elasticsearch, analogous to a table in a relational database. Supports time-based rolling index creation and automated lifecycle policies. OpenSearch uses ISM, while Elasticsearch uses ILM.
 
 ### Shards and Replicas
 
@@ -141,6 +141,7 @@ graph LR
     D --> E[aggregate-vector<br/>Deployment]
     E -->|ClickHouse| F[ClickHouse<br/>columnar]
     E -->|OpenSearch| G[OpenSearch<br/>inverted index]
+    E -->|Elasticsearch| I[Elasticsearch<br/>inverted index]
     F --> H[razor-api / Log Essentials<br/>query API on global]
     G --> H
 ```

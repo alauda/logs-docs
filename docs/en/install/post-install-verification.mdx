@@ -26,7 +26,7 @@ Even after the PLF is `Ready`, individual components can be in a soft restart. T
 kubectl -n cpaas-system get pods -l 'app.kubernetes.io/name in (aggregate-vector,razor)' -o wide
 ```
 
-Every pod should be `1/1 Running`. `CrashLoopBackOff` on `aggregate-vector` at this point is almost always the schema-migrations init-container (ClickHouse) or the OpenSearch template PUT (OpenSearch) — see the matching entries in [Troubleshooting](../how_to/troubleshooting.mdx).
+Every pod should be `1/1 Running`. `CrashLoopBackOff` on `aggregate-vector` at this point is usually the schema-migrations init-container (ClickHouse) or the ES-family index-template initialization path (OpenSearch or Elasticsearch) — see the matching entries in [Troubleshooting](../how_to/troubleshooting.mdx).
 
 On the collection cluster (which may or may not be the same cluster):
 
@@ -46,7 +46,7 @@ kubectl get feature log-center -o jsonpath='{.spec}' | jq
 
 Fields that should be populated:
 
-- `spec.type` — `clickhouse` or `opensearch`, matching the storage backend you installed.
+- `spec.instanceType` — `log-clickhouse`, `log-opensearch`, or `log-elasticsearch`, matching the storage backend you installed. `spec.type` remains the Feature category value `log`.
 - `spec.secureAddress` — the storage cluster's local ALB endpoint (not the Platform Access Address). If this points at the Platform Access Address, upgrade the operator; earlier operator builds derived it wrong (Bug 134).
 - `spec.secretRef` — the name of the callback secret in `cpaas-system` on the storage cluster; razor-api uses it to authenticate cross-cluster.
 
@@ -76,6 +76,21 @@ curl -sk -u admin:admin https://<os-endpoint>/_plugins/_ism/policies/cpaas-nativ
 ```
 
 Both should echo the object name. If either 404s, the runner Job did not complete — see the OpenSearch entries in [Troubleshooting](../how_to/troubleshooting.mdx).
+
+### Elasticsearch backend
+
+The same ES-family `opensearch-index-init` Job installs composable templates and Elasticsearch ILM policies. Check at least one template and the lifecycle policies:
+
+```bash
+ES="https://<es-endpoint>"
+ES_AUTH="<username>:<password>"
+
+curl -sk -u "$ES_AUTH" "$ES/_index_template/audit" | jq '.index_templates[0].name'
+curl -sk -u "$ES_AUTH" "$ES/_ilm/policy/audit" | jq 'keys'
+curl -sk -u "$ES_AUTH" "$ES/_cat/indices/audit-*?format=json" | jq 'length'
+```
+
+The first command should return `audit`, and the second should return an object containing `audit`. Repeat the template check for `event`, `log-workload`, and the other log categories when troubleshooting a partial write path. If the template or ILM policy is missing, inspect the `opensearch-index-init` Job and the Razor or operator logs. Elasticsearch 7.17.x and 8.x are the supported versions for this path.
 
 ## 5. Kafka is receiving records
 
@@ -126,8 +141,8 @@ kubectl -n cpaas-system exec -it deploy/razor -- \
   clickhouse-client -h <ch-endpoint> --database <log-db> \
   --query "SELECT count() FROM audit_data WHERE timestamp > now() - INTERVAL 5 MINUTE"
 
-# OpenSearch
-curl -sk -u admin:admin 'https://<os-endpoint>/audit-*/_count?q=timestamp:>=now-5m'
+# OpenSearch or Elasticsearch
+curl -sk -u admin:admin 'https://<search-endpoint>/audit-*/_count?q=timestamp:>=now-5m'
 ```
 
 Both should return non-zero on any active platform. Zero on `audit_data` for the ClickHouse backend and a healthy log count often means one of the write-path reshapes was skipped (see the Bug 169 aggvec CH reshape family in the operator's known-issue notes). Zero on OpenSearch's `audit-*` with a healthy log count means the aggregate-vector event/audit VRL is dropping records — again the operator's OpenSearch reshape branch.
@@ -140,4 +155,4 @@ Once every step above returns green, capture the following as the install baseli
 - The `PlatformLogForward.status.storageIdentity` — this snapshot ties the running install to the exact ClickHouse database or OpenSearch tenant it wrote to.
 - The `kafka --describe` output for the log topics, so a future partition-count change is a comparable diff.
 
-If per-project retention is important to the customer, verify the fresh install honours it. On ClickHouse this uses the `log-policy-config` ConfigMap and the razor-api cron; on OpenSearch it does not take effect at all — see [Known OpenSearch backend limitations](../architecture/component_suggestion.mdx#known-opensearch-backend-limitations) before you deliver.
+If per-project retention is important to the customer, verify the fresh install honours it. ClickHouse uses table TTLs and the project policy ConfigMap. OpenSearch uses ISM and Elasticsearch uses ILM. Both ES-family paths consume the project policy ConfigMap and Razor reconciles the backend-specific policy.

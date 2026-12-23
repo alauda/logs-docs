@@ -11,8 +11,8 @@ This page is the complete reference for every knob you can set, grouped by what 
 - **Replicas and resources** — scale razor and aggregate-vector up or down.
 - **Node placement** — pin the two Deployments to infra nodes.
 - **Runtime arguments** — short-term feature flags / `--log-level`.
-- **Sink tuning** — batching, buffering, retry, concurrency on the aggregate-vector → ClickHouse / OpenSearch write path.
-- **Retention** — TTL and hot-cold tiered storage on the ClickHouse side.
+- **Sink tuning** — batching, buffering, retry, concurrency on the aggregate-vector → ClickHouse / ES-family write path.
+- **Retention** — ClickHouse TTL and tiering, or ES-family ISM / ILM policies.
 
 At the end of the page there is an **annotated PLF template with every settable field**. SREs can copy it, trim the blocks they do not need, and apply.
 
@@ -23,7 +23,7 @@ At the end of the page there is an **annotated PLF template with every settable 
 - Every field on this page is optional. Fields you do not set follow the platform default; upgrading a cluster that has never touched these knobs is a no-op.
 
 :::warning Which backend block is active
-The `clickhouse` sink block under `spec.aggregateVector.sinks` is only rendered when `spec.externalStorage.type` is `clickhouse`. The `opensearch` block is only rendered when the type is `opensearch`. Setting a knob for the other backend on a running cluster is a silent no-op — the values sit in the CR but never reach Vector. The same rule applies to the `spec.clickhouse.*` retention block: it is only active when the platform manages the CH cluster (no `externalStorage`).
+The `clickhouse` sink block under `spec.aggregateVector.sinks` is rendered for the ClickHouse backend. The `opensearch` block is the ES-family sink and is rendered for both OpenSearch and Elasticsearch. Setting a knob for another backend on a running cluster is a silent no-op. The same rule applies to the `spec.clickhouse.*` retention block: it is only active for ClickHouse.
 
 Verify the backend with:
 
@@ -54,7 +54,7 @@ Both razor and aggregate-vector expose `replicas` and `resources` as first-class
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `replicas` | integer (≥ 1) | `3` | Scales the Kafka → ClickHouse / OpenSearch ingest tier. Drop to `1` on an evaluation cluster, raise above `3` when Kafka consumer lag grows faster than the storage backend ingests. |
+| `replicas` | integer (≥ 1) | `3` | Scales the Kafka → ClickHouse / ES-family ingest tier. Drop to `1` on an evaluation cluster, raise above `3` when Kafka consumer lag grows faster than the storage backend ingests. |
 | `resources` | `corev1.ResourceRequirements` | unset (operator baseline) | Sets both the request and the limit on the aggregate-vector container. |
 
 ### Recommended tier
@@ -105,20 +105,20 @@ Both components let the SRE append extra CLI args to the container entrypoint:
 
 Remove the overrides as soon as the incident is resolved — these are not meant to live in the CR forever. For long-term behavior changes, request a first-class CRD field, or use [How to Override the aggregate-vector Configuration](./vector-cm-override.mdx) for Vector-specific tweaks.
 
-## 4. Sink tuning (aggregate-vector → ClickHouse / OpenSearch)
+## 4. Sink tuning (aggregate-vector → ClickHouse / ES-family)
 
-`aggregate-vector` reads records from Kafka and writes them into ClickHouse or OpenSearch. Its batching, buffering, retry, and concurrency defaults suit the vast majority of clusters. Reach for the sink knobs when you observe **one specific symptom** in production; do not preemptively change defaults.
+`aggregate-vector` reads records from Kafka and writes them into ClickHouse or the ES-family sink. Its batching, buffering, retry, and concurrency defaults suit the vast majority of clusters. Reach for the sink knobs when you observe **one specific symptom** in production; do not preemptively change defaults.
 
 | Symptom | Sink | Field(s) to consider |
 | --- | --- | --- |
 | ClickHouse logs show frequent `TooManyParts` / `max_partitions_per_insert_block` | ClickHouse | `requestConcurrency` (lower to a fixed value), `batchMaxEvents` (larger flush) |
 | ClickHouse HTTP `413 Payload Too Large` | ClickHouse | `batchMaxBytes` (lower) |
-| Audit ingest latency too high | ClickHouse or OpenSearch | `batchTimeoutSecs` (lower) |
+| Audit ingest latency too high | ClickHouse or ES-family | `batchTimeoutSecs` (lower) |
 | Kafka lag climbs even though the storage backend looks idle | either | `bufferMaxEvents` (larger) |
 | Pod memory pressure or `Killed` events on `aggregate-vector` | either | `bufferMaxEvents` (smaller) |
-| OpenSearch bulk breaker trips (`network.breaker.inflight_requests`) | OpenSearch | `batchMaxBytes` (lower) |
-| OpenSearch cluster rolls or GC pauses cause temporary write failure | OpenSearch | `requestRetryMaxDurationSecs` (up to `3600`) |
-| Repeated OpenSearch `es_rejected_execution_exception` triggers "duplicate index" alerts on your side | OpenSearch | `retryPartial: false` (see caveat) |
+| Search backend bulk breaker trips (`network.breaker.inflight_requests`) | ES-family | `batchMaxBytes` (lower) |
+| Search backend rolls or GC pauses cause temporary write failure | ES-family | `requestRetryMaxDurationSecs` (up to `3600`) |
+| Repeated `es_rejected_execution_exception` triggers "duplicate index" alerts on your side | ES-family | `retryPartial: false` (see caveat) |
 
 If your symptom is not on this list, capture the storage-side error before tuning; changing a knob without a specific reason usually makes things worse.
 
@@ -142,17 +142,17 @@ Notes:
 - The Vector `buffer.type` is always `memory` and is not tunable. Kafka is the durable buffer; a second on-disk buffer inside Vector would duplicate durability without extra safety. When the memory buffer fills, Vector back-pressures the Kafka source and records stay on the broker; a Vector restart replays them from the last committed offset.
 - `requestConcurrency` accepts three forms: the strings `"adaptive"` or `"fixed"`, or a positive integer written as a string (for example `"4"`). The platform renders quoted strings as quoted strings and integer strings as bare integers in the Vector configuration.
 
-### OpenSearch sink knobs
+### ES-family sink knobs
 
-Set under `spec.aggregateVector.sinks.opensearch`. The same knobs apply to the legacy Elasticsearch backend (`output.type: elasticsearch`).
+Set under `spec.aggregateVector.sinks.opensearch`. This block is used for both `externalStorage.type: opensearch` and `externalStorage.type: elasticsearch`. It is also the compatibility surface for legacy chart-managed Elasticsearch.
 
 | Field | Type | Default | When to change |
 | --- | --- | --- | --- |
-| `batchMaxBytes` | integer (≥ 1024) | `5242880` (5 MB) | The most important OpenSearch knob. Raise to `10485760` (10 MB) on OpenSearch clusters with large heap; lower when you see the bulk breaker (`network.breaker.inflight_requests`) trip with HTTP 429. |
+| `batchMaxBytes` | integer (≥ 1024) | `5242880` (5 MB) | The most important ES-family knob. Raise to `10485760` (10 MB) on clusters with large heap; lower when you see the bulk breaker (`network.breaker.inflight_requests`) trip with HTTP 429. |
 | `batchMaxEvents` | integer (≥ 1) | `100000` | Rarely the primary throttle; `batchMaxBytes` and `batchTimeoutSecs` usually flush first. Lower if you want event count to drive flushes. |
 | `batchTimeoutSecs` | integer (≥ 1) | `60` | Lower for real-time-sensitive log types. |
-| `bufferMaxEvents` | integer (≥ 1) | `50000` | Raise when Kafka lag climbs even though OpenSearch is idle; lower when pod memory is tight. |
-| `requestRetryMaxDurationSecs` | integer (≥ 1) | `3600` (1 h) | The default suits OpenSearch rolls and GC pauses. Lower it only on very stable OpenSearch environments where a 1-hour retry window creates noise; raise is rarely useful. |
+| `bufferMaxEvents` | integer (≥ 1) | `50000` | Raise when Kafka lag climbs even though the search backend is idle; lower when pod memory is tight. |
+| `requestRetryMaxDurationSecs` | integer (≥ 1) | `3600` (1 h) | The default suits ES-family rolls and GC pauses. Lower it only on a stable backend where a 1-hour retry window creates noise. |
 | `retryPartial` | boolean | `true` | Whether item-level partial failures (`es_rejected_execution_exception`, `too_many_requests`) are retried instead of silently dropped. Keep `true` unless you have a specific reason to opt out. |
 
 `retryPartial: false` caveat: **only** disable partial-failure retry when you have a strong reason (for example, your monitoring cannot tolerate the duplicate-index alert that retries can trigger) and you have verified that duplicates are folded away by the platform's idempotent `bulk.action = create` + document `_id` pattern. In earlier ACP releases the default was effectively `false` and one production cluster silently dropped 79,000 records; the current default `true` exists to prevent that class of incident.
@@ -162,7 +162,7 @@ Notes:
 - The Vector `buffer.type` is `memory` and `buffer.when_full` is `block`; neither is tunable. See the ClickHouse sink notes for the reasoning.
 - `compression: gzip`, `bulk.action: create`, and `api_version: v8` are fixed by the platform because they express the invariants of the OpenSearch write path (compression saves 3–5× on the wire; `create` + document `_id` keeps retries idempotent; `v8` avoids the removed `_type` field that OpenSearch 3.7 rejects). These are not exposed as knobs.
 
-## 5. Retention (platform-managed ClickHouse only)
+## 5. Retention
 
 When the platform manages the ClickHouse cluster (`spec.externalStorage` is **not** set and `spec.clickhouse` is), the PLF carries the retention settings. On external-ClickHouse deployments these are managed on the external CH side by the customer DBA and `spec.clickhouse` is not valid.
 
@@ -191,15 +191,17 @@ Hot-cold tiered storage (ClickHouse S3 backing disk):
 `tieredPolicy`, `coldTTL`, and the S3 secrets (`s3DataSecretRef`, `s3ColdSecretRef`) are frozen on the first `apply`. CH only sets `storage_policy` at `CREATE TABLE` time, there is no `ALTER TABLE MODIFY SETTING` path, and a mid-life flip silently breaks TTL migrations. To change these values, delete and re-create the PLF.
 :::
 
+For ES-family backends, platform and project hot retention are managed by Razor through ISM or ILM. The `spec.clickhouse.ttl`, `spec.clickhouse.coldTTL`, and ClickHouse tiered-policy fields do not configure OpenSearch or Elasticsearch.
+
 For full walkthroughs, see:
 
 - [How to Use S3 Storage with ClickHouse](./clickhouse-s3-storage.mdx)
 - [How to Set the Retention Time of Cold Data for a Project](./project-cold-data-retention.mdx)
 - [How to Set Platform-Default Log Retention](./platform-default-log-retention.mdx)
 
-## 6. Complete annotated PLF template — external ClickHouse
+## 6. Complete annotated PLF template — external storage
 
-This is the common 4.4 / 4.5 production shape: external CH, external Kafka, platform-managed razor and aggregate-vector. Every settable field is shown; delete any block you do not need.
+This is a common 4.4 / 4.5 production shape: an external storage backend, external Kafka, and platform-managed Razor and aggregate-vector. Change `externalStorage.type` and the storage Secret for ClickHouse, OpenSearch, or Elasticsearch. Every settable field is shown; delete any block you do not need.
 
 ```yaml
 apiVersion: log.alauda.io/v1alpha1
@@ -211,23 +213,23 @@ spec:
   # and provisioning). On the OpenSearch branch the operator ignores it and
   # reads externalStorage.type instead. Omit entirely for FreshKafkaOnly.
   output:
-    type: clickhouse                                # clickhouse | opensearch
+    type: clickhouse                                # clickhouse | opensearch | elasticsearch
 
   # installMode defaults to Fresh. Adopt is set only by the operator's
   # auto-migration path when upgrading from a chart-managed 4.2 / 4.3 stack.
   # Do NOT hand-set Adopt.
   # installMode: Fresh
 
-  # --- External storage: ClickHouse or OpenSearch ------------------------
+  # --- External storage: ClickHouse, OpenSearch, or Elasticsearch ----------
   externalStorage:
-    type: clickhouse                                # clickhouse | opensearch
+    type: clickhouse                                # clickhouse | opensearch | elasticsearch
     # The connection secret: endpoint / cluster / database / username /
     # password / tls.*. Shape documented at install/index.mdx §2.3.
     secretRef:
       name: platform-default-ch-conn
       namespace: cpaas-system
     # CH layout echoed to log-storage-operator. MUST match the
-    # ClickHouseInstallation shards x replicas. On the OpenSearch branch
+    # ClickHouseInstallation shards x replicas. On the ES-family branches
     # both are informational; set 1 / 1.
     shards: 1
     replicas: 3
@@ -241,7 +243,7 @@ spec:
       name: platform-default-mq-conn
       namespace: cpaas-system
 
-  # --- aggregate-vector: Kafka -> CH/OS ingest tier -----------------------
+  # --- aggregate-vector: Kafka -> storage ingest tier ---------------------
   aggregateVector:
     replicas: 3                                     # §1. default 3; 1 on eval
     resources:                                      # §1. match tier table
