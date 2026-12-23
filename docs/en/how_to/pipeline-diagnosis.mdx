@@ -21,6 +21,7 @@ collector cluster                                 storage cluster
 │ nevermore   │ ──────────────▶ │ razor │ ─────────▶ │ aggregate-   │ ───────▶ │ ClickHouse │
 │ (DaemonSet) │   razorEndpoint │  :8080│  :9092 SASL│ vector       │   :8123  │ or         │
 │             │                 │       │            │              │          │ OpenSearch │
+│             │                 │       │            │              │          │ or ES      │
 └─────────────┘                 └───────┘            └──────────────┘          └────────────┘
                                                                                      ▲
                                                                               SELECT │
@@ -63,7 +64,7 @@ kubectl -n cpaas-system get deploy -l app.kubernetes.io/name=razor \
   -o jsonpath='{range .items[0].spec.template.spec.containers[0].args[*]}  {@}{"\n"}{end}'
 ```
 
-The razor args are the authoritative wiring: they name the Kafka bootstrap Service, the SASL mechanism, the three topic names, the ClickHouse endpoint Service, database, cluster, and shards / replicas. Everything on this page refers to those values; do not guess them from a previous site.
+The razor args are the authoritative wiring. They name the Kafka bootstrap, the three topic names, and the selected storage endpoint. ClickHouse deployments also include database, cluster, and shard or replica arguments. ES-family deployments include the Elasticsearch endpoint and `--elasticsearch-flavor=es` or `os`. Do not guess these values from a previous site.
 
 On a collector cluster, the equivalent fact is the `ClusterLogCollect`:
 
@@ -198,7 +199,7 @@ kubectl -n cpaas-system exec $EXPORTER_POD -- wget -qO- localhost:9404/metrics |
 
 ### 2.4 Consumer and writer — `aggregate-vector`
 
-**What it does.** Deployment on the storage cluster. Consumes the three Kafka topics, applies VRL remap rules, and writes to ClickHouse or OpenSearch via the HTTP API.
+**What it does.** Deployment on the storage cluster. Consumes the three Kafka topics, applies VRL remap rules, and writes to ClickHouse or the ES-family backend through the HTTP API.
 
 **Find it.**
 
@@ -221,7 +222,7 @@ kubectl -n cpaas-system logs -l app.kubernetes.io/name=aggregate-vector --tail=2
 - ClickHouse `Code: 252. TooManyParts` → flush is too small for the shard's merge budget. See [plf-tuning.mdx §4 ClickHouse sink knobs](./plf-tuning.mdx) — raise `batchMaxEvents`, or cap `requestConcurrency` to a fixed value.
 - ClickHouse `413 Payload Too Large` → `batchMaxBytes` exceeds `http_max_request_size` on the server; lower it or raise the server limit.
 - ClickHouse `Code: 407. DECIMAL_OVERFLOW` or similar numeric-range errors → the CH server is from a different release than the one the writer was validated against (observed on `eco-oss/clickhouse-group` v26.x against the ACP 4.4 aggregate-vector). The data path is **not** broken for normal records, but some downstream components may be — see §3 "Known broken: alert history on CH v26.x".
-- OpenSearch `429 rejected_execution_exception` → bulk breaker tripped; lower `batchMaxBytes` or wait for GC pauses to pass.
+- OpenSearch or Elasticsearch `429 rejected_execution_exception` → bulk breaker tripped; lower `batchMaxBytes` or wait for GC pauses to pass.
 - Pod `OOMKilled` → `spec.aggregateVector.resources.limits.memory` too low, or `bufferMaxEvents` too high; see [plf-tuning.mdx §1](./plf-tuning.mdx).
 
 ### 2.5 Storage — ClickHouse
@@ -300,9 +301,35 @@ kubectl -n cpaas-system exec $OS_POD -- curl -sk -u "$OS_USER:$OS_PASS" https://
 kubectl -n cpaas-system exec $OS_POD -- curl -sk -u "$OS_USER:$OS_PASS" https://localhost:9200/_cluster/health?pretty
 ```
 
-Known limitations of this backend are summarised in [architecture/component_suggestion.mdx § Known OpenSearch backend limitations](../architecture/component_suggestion.mdx#known-opensearch-backend-limitations); do not spend time reconfiguring a limitation that is intentional.
+Use the backend-specific checks in the [Log Component Selection Guide](../architecture/component_suggestion.mdx) when comparing OpenSearch behavior with Elasticsearch.
 
-### 2.7 Query — `razor-api` (global cluster)
+### 2.7 Storage — Elasticsearch
+
+Use this section when `spec.externalStorage.type` is `elasticsearch`.
+
+**Find it.** The 4.4 path uses an external Elasticsearch cluster. There may be no Elasticsearch pods in the storage cluster namespace.
+
+```bash
+kubectl -n cpaas-system get platformlogforward platform-default \
+  -o jsonpath='{.spec.externalStorage.secretRef.name}{"\n"}'
+kubectl -n cpaas-system get job opensearch-index-init
+```
+
+**What to look at.** Use the endpoint and credentials from the referenced Secret:
+
+```bash
+ES="https://<elasticsearch-endpoint>"
+ES_AUTH="<username>:<password>"
+
+curl -sk -u "$ES_AUTH" "$ES/_cluster/health?pretty"
+curl -sk -u "$ES_AUTH" "$ES/_index_template/audit" | jq
+curl -sk -u "$ES_AUTH" "$ES/_ilm/policy/audit" | jq
+curl -sk -u "$ES_AUTH" "$ES/_cat/indices?v" | head -40
+```
+
+`_cluster/health` must respond successfully, the `audit` template and ILM policy should exist, and the log, event, and audit index counts should increase while Kafka offsets advance. HTTP 401 or 403 points to the Elasticsearch account or permissions. HTTP 429 points to search-backend pressure. A missing template points to the `opensearch-index-init` Job or the external endpoint.
+
+### 2.8 Query — `razor-api` (global cluster)
 
 **What it does.** HTTP API (`:443`) on the global cluster that serves `/platform/logging.alauda.io/v2/...` endpoints the console hits. For each cluster, `razor-api` proxies to the `razor` of the storage cluster declared on the collector's `ClusterLogCollect.spec.targetStorage.cluster`.
 
@@ -317,7 +344,7 @@ kubectl -n cpaas-system get svc razor-api
 
 ```bash
 kubectl -n cpaas-system logs -l service_name=razor-api --tail=200 | \
-  grep -iE 'error|clickhouse|401|500|timeout'
+  grep -iE 'error|clickhouse|elasticsearch|opensearch|401|500|timeout'
 ```
 
 **Common failures.**
@@ -374,11 +401,11 @@ For the common reports, the fastest route to the right layer:
 | `RdsKafkaUser` | one | storage cluster | SASL account and ACLs. |
 | `ClickHouseInstallation` | per install | storage cluster | CH cluster definition. `.spec.configuration.clusters[0].name` must match razor's `--clickhouse-cluster` arg. |
 | `Secret` | `platform-default-mq-conn` | storage cluster | Kafka endpoint + SASL credentials for the data plane. |
-| `Secret` | `platform-default-ch-conn` (or `platform-default-os-conn`) | storage cluster | CH / OS endpoint + credentials for the data plane. |
+| `Secret` | `platform-default-ch-conn`, `platform-default-os-conn`, or `platform-default-es-conn` | storage cluster | Selected storage endpoint + credentials for the data plane. |
 | `ConfigMap` | `aggregate-vector-config` | storage cluster | Operator-rendered Vector config. Grep when a knob you set does not take effect. |
 | `Service` | `razor` | storage cluster | Ingest callback (`:8080`). |
 | `Service` | `razor-api` | global cluster | Query API (`:443`). |
-| `Service` | `<chi-name>-*` and `chendpoint-<chi-name>` | storage cluster | CH entrypoint; discover via the CHI name from `kubectl get chi`. |
+| `Service` | `<chi-name>-*` and `chendpoint-<chi-name>` | storage cluster | ClickHouse entrypoint when ClickHouse is selected. |
 
 ## Related topics
 
