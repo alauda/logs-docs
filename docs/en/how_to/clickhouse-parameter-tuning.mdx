@@ -12,6 +12,30 @@ Edit the `ClickHouseInstallation` (CHI) so that the ClickHouse Operator can gene
 The example assumes a limit of 4 CPU cores and 8 GiB of memory per Pod. It leaves node-level Transparent Huge Pages (THP) settings unchanged. Test the values against your ClickHouse version and workload. Fewer merge threads can increase the backlog of unmerged parts, and disabling profiling reduces the diagnostic data available for troubleshooting. Schedule the change and rollback for a maintenance window because each can trigger a rolling restart.
 :::
 
+## Understand Part-Count Thresholds
+
+The merge settings in this guide control merge concurrency and the size of a merge. They do not set the number of active parts that ClickHouse permits. ClickHouse uses the following `MergeTree` settings for part-count pressure.
+
+| Setting | Behavior | ClickHouse 25.x default |
+| --- | --- | --- |
+| `merge_tree/parts_to_delay_insert` | Artificially slows `INSERT` when one partition reaches this number of active parts. | `1000` |
+| `merge_tree/parts_to_throw_insert` | Rejects `INSERT` with `TOO_MANY_PARTS` when one partition has more active parts than this value. | `3000` |
+| `merge_tree/max_parts_in_total` | Rejects `INSERT` when the table has more active parts across all partitions than this value. | `100000` |
+| `merge_tree/max_parts_to_merge_at_once` | Limits the number of parts selected by one merge. It is not a limit on the number of stored parts. | `100` |
+
+The value `1000` usually refers to `parts_to_delay_insert`. It is a delay threshold, not the maximum merge batch size. Keep `parts_to_throw_insert` higher than `parts_to_delay_insert`. ClickHouse 25.1 and later use `1000` and `3000` as the defaults for these two settings. Older versions used lower defaults. Check the effective values on every replica before changing them because the defaults and table-level overrides can differ by ClickHouse version and workload.
+
+To set the thresholds explicitly in the merge patch, add these keys under `spec.configuration.settings` in `$workdir/tuning.yaml`.
+
+```yaml
+      merge_tree/parts_to_delay_insert: 1000
+      merge_tree/parts_to_throw_insert: 3000
+      merge_tree/max_parts_in_total: 100000
+      merge_tree/max_parts_to_merge_at_once: 100
+```
+
+These values match the ClickHouse 25.x defaults. Raising a threshold only postpones backpressure or rejection. It does not increase merge capacity, so monitor active parts, delayed inserts, rejected inserts, and merge backlog after any change.
+
 ## Before You Begin
 
 Use a user account with permission to patch the CHI, inspect cluster-scoped ResourcePatch objects, and run commands in ClickHouse Pods. Sentry skips updates from identities that start with `system:`, including Kubernetes service accounts.
@@ -62,6 +86,10 @@ spec:
       merge_tree/enable_vertical_merge_algorithm: 1
       merge_tree/max_bytes_to_merge_at_max_space_in_pool: 2147483648
       merge_tree/merge_max_block_size: 1024
+      merge_tree/parts_to_delay_insert: 1000
+      merge_tree/parts_to_throw_insert: 3000
+      merge_tree/max_parts_in_total: 100000
+      merge_tree/max_parts_to_merge_at_once: 100
       merge_tree/number_of_free_entries_in_pool_to_execute_mutation: 4
       merge_tree/number_of_free_entries_in_pool_to_execute_optimize_entire_partition: 4
       merge_tree/number_of_free_entries_in_pool_to_lower_max_size_of_merge: 4
@@ -156,7 +184,11 @@ WHERE name LIKE 'number_of_free_entries_in_pool_%'
    OR name IN (
      'merge_max_block_size',
      'max_bytes_to_merge_at_max_space_in_pool',
-     'enable_vertical_merge_algorithm'
+     'enable_vertical_merge_algorithm',
+     'parts_to_delay_insert',
+     'parts_to_throw_insert',
+     'max_parts_in_total',
+     'max_parts_to_merge_at_once'
    );
 
 SELECT name,
@@ -196,6 +228,10 @@ Compare the results with the example values.
 | `merges_mutations_memory_usage_soft_limit` | `1073741824` |
 | `merge_tree/merge_max_block_size` | `1024` |
 | `merge_tree/max_bytes_to_merge_at_max_space_in_pool` | `2147483648` |
+| `merge_tree/parts_to_delay_insert` | `1000` |
+| `merge_tree/parts_to_throw_insert` | `3000` |
+| `merge_tree/max_parts_in_total` | `100000` |
+| `merge_tree/max_parts_to_merge_at_once` | `100` |
 | `merge_tree/number_of_free_entries_in_pool_to_execute_mutation` | `4` |
 | `merge_tree/number_of_free_entries_in_pool_to_lower_max_size_of_merge` | `4` |
 | `merge_tree/number_of_free_entries_in_pool_to_execute_optimize_entire_partition` | `4` |
