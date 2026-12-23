@@ -305,4 +305,4 @@ The `platform-default-mq-conn` Secret and the strimzi-maintained `Secret/<KAFKA_
 - [Post-install Verification](./post-install-verification.mdx) — Seven-step end-to-end verification after any install path.
 - [Fast Upgrade from Legacy Elasticsearch to OpenSearch](../upgrade/fast-from-es.mdx) — ES → OS migration path for existing installs.
 - [Troubleshooting the Logging Stack](../how_to/troubleshooting.mdx) — Common failure index.
-- [How to Add Custom etcd-sync Ignore Rules on the Log Storage Cluster](../how_to/dr-custom-etcd-sync-ignore-cm.mdx) — Required when deploying the pair as a DR (active/standby) pair on the released v4.4 operator: fills the two gaps (Kafka CR groups, strimzi-generated Secrets) the baseline ignore list does not yet cover.
+- [How to Configure etcd-sync Ignore Rules on the Log Storage Cluster](../how_to/dr-custom-etcd-sync-ignore-cm.mdx) — Use this page to check the operator baseline and add missing ignore-prefix rules before the next etcd-sync pass.

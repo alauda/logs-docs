@@ -376,4 +376,4 @@ kubectl -n cpaas-system delete platformlogforward platform-default
 - [Post-install Verification](./post-install-verification.mdx) — Seven-step end-to-end verification after any install path.
 - [Manual Install — External ClickHouse](./manual-install-external-clickhouse.mdx) — Full-control counterpart to this scripted path.
 - [Troubleshooting the Logging Stack](../how_to/troubleshooting.mdx) — Common failure index.
-- [How to Add Custom etcd-sync Ignore Rules on the Log Storage Cluster](../how_to/dr-custom-etcd-sync-ignore-cm.mdx) — Required when deploying the pair as a DR (active/standby) pair on the released v4.4 operator: fills the two gaps (Kafka CR groups, strimzi-generated Secrets) the baseline ignore list does not yet cover. The external CH side is already handled by the operator baseline.
+- [How to Configure etcd-sync Ignore Rules on the Log Storage Cluster](../how_to/dr-custom-etcd-sync-ignore-cm.mdx) — Use this page to check the operator baseline and add missing ignore-prefix rules before the next etcd-sync pass.
