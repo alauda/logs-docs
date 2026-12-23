@@ -4,44 +4,47 @@ weight: 25
 
 # Configure Cluster-Wide Multiline Log Merging for Containers
 
-Use a regular expression to identify the first line of each log event.
-Filebeat can then collect a multiline message, such as a Java stack trace,
-as a single log record with the original line breaks.
+Use Filebeat to join Java stack trace lines into one log record while
+preserving the original line breaks. This configuration applies to every
+container log collected by the container input across the cluster.
 
 :::warning Cluster-wide impact and risk of data loss
-The same rule applies to **both standard output (`stdout`) and standard error
-(`stderr`)** for all containers collected by this input across the cluster.
+The rule is global. It applies to all namespaces, workloads, and containers
+collected by `filebeat-log-containers.yml`. ACP 4.2 does not provide a
+namespace-level or application-level scope for this rule.
 
-Only enable the rule if it matches every event's first line and none of its
-continuation lines. Otherwise, Filebeat can merge unrelated events or split
-one event into several records. A continuous stream of lines that do not
-match can delay delivery indefinitely.
+The rule treats lines matching the continuation pattern as part of the
+previous event. A normal event that starts with one of those prefixes can be
+appended to the previous event. Test the rule against all workloads before
+enabling it.
 
-With `max_lines: 500`, Filebeat keeps at most 500 lines per event, including
-the first line. **Filebeat discards any additional continuation lines.**
-Rolling back the rule cannot recover discarded content.
+`max_lines: 500` includes the first line of an event. With this
+configuration, 1,000 consecutive lines that do not match the pattern start
+separate events, so they do not consume one 500-line buffer. If one event has
+more than 500 physical lines because its continuation lines match the
+pattern, Filebeat keeps the first 500 lines, discards the remaining lines,
+and does not create a second event for them. A later rollback cannot recover
+discarded content.
 :::
 
-## Choose a first-line pattern
+## Check the log format
 
-Check consecutive events from each workload in a staging cluster. In this
-example, each event starts with a timestamp. The date and time can be
-separated by a space or by `T`. The same pattern accepts both formats.
+Check consecutive events from every workload in a staging cluster. The
+following Java stack trace uses a timestamp for the event's first line. The
+other lines match the continuation pattern used in this page.
 
 ```text
-2026-12-17 10:00:00 ERROR request failed
-request_id=42
-reason=timeout
-2026-12-17T10:00:01 INFO retry started
+2026-12-17 04:05:12.000 ERROR processing failed iteration=36
+java.lang.RuntimeException: demo exception from iteration=36
+    at com.example.OrderService.create(OrderService.java:128)
+    at com.example.OrderController.create(OrderController.java:56)
+Caused by: java.sql.SQLException: connection timeout
+    at com.mysql.jdbc.Connection.connect(Connection.java:42)
 ```
 
-The first three lines form one record. The fourth line starts a second
-record. If the last line started with `[INFO]` instead of a timestamp,
-Filebeat would append it to the first record.
-
-If your logs use a different first-line marker, adjust `pattern` before
-applying the rule. If no single pattern identifies event boundaries across
-all workloads, do not enable this rule cluster-wide.
+Do not enable this rule if another workload uses `java.`, `at`, or `Caused by:`
+as the first line of an independent event. Because the container rule is
+global, you cannot exclude that workload by namespace or application.
 
 ## Configure the container input
 
@@ -62,24 +65,23 @@ cp filebeat-log-containers.original.yml filebeat-log-containers.yml
 ```
 
 If the working copy is missing or empty, check the namespace and your
-permissions before continuing. In `filebeat-log-containers.yml`, insert
-the following block immediately after `- /var/log/containers/*.log`.
-Align `multiline` with `paths`. If a multiline rule already exists, check
-who manages it before replacing it.
+permissions before continuing. In `filebeat-log-containers.yml`, insert the
+following settings immediately after `- /var/log/containers/*.log`. Keep the
+settings at the same indentation level as `paths`.
 
 ```yaml
-  multiline:
-    pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}'
-    negate: true
-    match: after
-    timeout: 5s
-    max_lines: 500
+  multiline.type: pattern
+  multiline.pattern: '^[[:space:]]+(at|\.{3})[[:space:]]+\b|^Caused by:|^java.'
+  multiline.negate: false
+  multiline.match: after
+  multiline.timeout: 3s
+  multiline.max_lines: 500
 ```
 
-With `negate: true` and `match: after`, Filebeat appends each line that
-does not match `pattern` to the previous event. Filebeat sends the buffered
-event when it reads the next matching first line or when it reads no new
-line for `5s`. Each new continuation line restarts the timeout.
+With `multiline.negate: false` and `multiline.match: after`, Filebeat appends
+lines that match `multiline.pattern` to the previous event. A line that does
+not match starts a new event. Filebeat flushes a buffered event after no new
+line arrives for `3s`.
 
 Review the changes, then apply the edited template with Python 3 and
 `kubectl`. The patch checks that the live template still matches your
@@ -123,18 +125,19 @@ manages the ConfigMap before relying on automatic rollback.
 ## Verify the result
 
 If the `nevermore` DaemonSet starts a rolling update, wait for it to finish.
-Use a new, single-container test Pod for each run. Have the container emit
-the four lines in the timestamp example in quick succession.
-If you changed the pattern, use matching first lines for the two events.
+Use a new, single-container test Pod for each run. Have the container emit the
+six lines in the Java example in quick succession, followed by a new event
+whose first line does not match the continuation pattern.
 
 After the timeout and log delivery, [search the logs](../functions/log.mdx)
-for the test Pod. Expect **two records**. The first should contain the
-error and both detail lines with line breaks preserved. The retry message
-should appear separately. If the record count differs, check which lines
-match the pattern and whether a pause between lines exceeded the timeout.
-If all four lines appear separately, check that the rendered input file
+for the test Pod. Expect two records. The first record should contain all six
+Java lines with line breaks preserved. The second record should contain the
+new event. If the record count differs, check which lines match the pattern
+and whether a pause between lines exceeded the timeout.
+
+If all Java lines appear separately, check that the rendered input file
 `/etc/filebeat/filebeat-log-containers.yml` in the `nevermore` Pod on the
-test node contains the rule.
+test node contains the six `multiline.*` settings.
 
 If you use ClickHouse, you can also query the records directly. Replace
 `<clickhouse-pod>` with the ClickHouse Pod name, `<test-namespace>` with
@@ -153,10 +156,11 @@ kubectl -n cpaas-system exec -c clickhouse '<clickhouse-pod>' -- \
     FORMAT Vertical"
 ```
 
-### Example with a Java stack trace
+### Java stack trace example
 
-Only the first line of this stack trace matches the timestamp pattern.
-Filebeat collects all six lines in one record.
+The timestamp line and the next event line do not match the continuation
+pattern. The five stack trace lines do match it and are appended to the first
+event.
 
 ```text
 2026-12-17 04:05:12.000 ERROR processing failed iteration=36
@@ -165,10 +169,8 @@ java.lang.RuntimeException: demo exception from iteration=36
     at com.example.OrderController.create(OrderController.java:56)
 Caused by: java.sql.SQLException: connection timeout
     at com.mysql.jdbc.Connection.connect(Connection.java:42)
+2026-12-17 04:05:13.000 INFO retry started
 ```
-
-If every line starts with a matching timestamp, the pattern starts a separate
-record for each line.
 
 ## Rollback
 
@@ -181,8 +183,8 @@ kubectl get rpch '<patch-name>' -o yaml
 ```
 
 Delete the patch only if it targets `nevermore-config` in the intended
-namespace and contains only this change. Deleting a shared patch would
-also remove the other changes it manages.
+namespace and contains only this change. Deleting a shared patch would also
+remove the other changes it manages.
 
 ```bash
 kubectl delete rpch '<patch-name>'
@@ -197,7 +199,6 @@ kubectl -n cpaas-system get cm nevermore-config \
 diff -u filebeat-log-containers.original.yml filebeat-log-containers.restored.yml
 ```
 
-If the original template is restored, the commands succeed and `diff`
-prints nothing. Investigate any errors or differences before assuming the
-rollback succeeded. Repeat the test with new logs. With the default template,
-the four lines appear as four records. Previously stored records stay unchanged.
+If the original template is restored, `diff` prints nothing. Investigate any
+differences before assuming the rollback succeeded. Repeat the test with new
+logs. Previously stored records stay unchanged.
