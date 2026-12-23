@@ -8,17 +8,19 @@ sourceSHA: de8684967169dd8cf37f798e6022c102cb552424cb291405a007fe5776c9d337
 :::warning Applies to earlier releases only
 This guide describes the Elasticsearch storage Cluster Plugin's `elasticsearch.address` / `basicAuthSecretName` install-form fields, retained here as reference material for ACP 4.2 / 4.3 installations that are still running the chart-installed Elasticsearch stack.
 
-**ACP 4.4 and 4.5 do not ship the Elasticsearch backend at all.** Fresh 4.4 or 4.5 installs reach an external ClickHouse or OpenSearch and an external Kafka through the two `platform-default-*` connection Secrets — external interfacing is the default install path, not an opt-in. Follow [Installation](../install/index.mdx) and skip this guide. Customers upgrading from ACP 4.3 on Elasticsearch migrate to ClickHouse or OpenSearch during the upgrade; see the [Upgrade guide](../upgrade.mdx).
+**Do not use this chart-based procedure for ACP 4.4.** ACP 4.4 supports an external Elasticsearch backend through `PlatformLogForward.spec.externalStorage.type: elasticsearch`, with `platform-default-es-conn` and an external Kafka connection Secret. Follow [Installation](../install/index.mdx) for that path. This page remains only for legacy ACP 4.2 / 4.3 Cluster Plugin installations and their upgrade or migration procedures.
 :::
 
 You can interface with external Elasticsearch or Kafka clusters by writing YAML configurations. Depending on your requirements, you can choose to interface with only the external Elasticsearch cluster (while installing Kafka in the current cluster), or you can interface with both the external Elasticsearch and Kafka clusters simultaneously.
 
 :::tip
 
-The supported versions for interfacing with external Elasticsearch are as follows:
+The versions below belong to the legacy Cluster Plugin procedure:
 
 - Elasticsearch 6.x supports versions 6.6 - 6.8;
 - Elasticsearch 7.x supports versions 7.0 - 7.10.2, with a recommendation to use 7.10.2.
+
+For the ACP 4.4 external backend, use Elasticsearch 7.17.x or 8.x and the connection Secret documented in [Installation](../install/index.mdx). The legacy `elasticsearch.address` and `basicAuthSecretName` fields do not configure the 4.4 operator path.
 
 :::
 

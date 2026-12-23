@@ -6,6 +6,8 @@ weight: 15
 
 This chapter covers the supported upgrade paths for the ACP 4.4 and 4.5 logging stack (same stack on ACP 4.4 and 4.5):
 
+ACP 4.4 also supports a fresh external Elasticsearch backend through `PlatformLogForward.spec.externalStorage.type: elasticsearch`. The legacy Elasticsearch procedure below applies only when the source cluster still runs the chart-managed Elasticsearch stack.
+
 - **Log Storage for Elasticsearch** on ACP 4.2 or 4.3: follow [Upgrade from Log Storage for Elasticsearch](./upgrade/legacy-elasticsearch.mdx) and [Historical Data Migration](./migration/index.mdx). The rest of this page does not apply.
 - **Log Storage for ClickHouse** on ACP 4.2 or 4.3: follow *From ACP 4.2 or 4.3 to 4.4* below.
 - **ACP 4.4 onwards**: see *After ACP 4.4* below.

@@ -4,7 +4,7 @@ weight: 24
 
 # How to Set the Default Log Retention Time
 
-Platform-default retention controls how long each log category stays in ClickHouse before it is deleted. Values are set on the `PlatformLogForward` resource and apply to every project that doesn't declare its own override.
+Platform-default retention controls how long each log category is kept by the selected storage backend. ClickHouse uses table TTLs, OpenSearch uses ISM policies, and Elasticsearch uses ILM policies. ClickHouse values are set on `PlatformLogForward`. ES-family policies are provisioned and reconciled by Razor.
 
 For per-project overrides, see [How to Set the Retention Time of Cold Data for a Project](./project-cold-data-retention.mdx).
 
@@ -12,7 +12,7 @@ For per-project overrides, see [How to Set the Retention Time of Cold Data for a
 
 Confirm the target storage cluster:
 
-1. Uses **Alauda Container Platform Log Storage Management** with `PlatformLogForward.spec.externalStorage.type: clickhouse` (OpenSearch is covered at the end of this page).
+1. Uses **Alauda Container Platform Log Storage Management** with `PlatformLogForward.spec.externalStorage.type` set to `clickhouse`, `opensearch`, or `elasticsearch`.
 2. Has `PlatformLogForward` named `platform-default` already provisioned.
 3. Is accessed by an account that can edit `platformlogforwards.log.alauda.io`.
 
@@ -32,7 +32,7 @@ Retention lives at `spec.clickhouse.ttl.*` on the `PlatformLogForward` resource.
 
 `0` means never delete, so a fresh install retains everything until an explicit retention is set. Pick values that match your disk budget and compliance window.
 
-## Edit the PlatformLogForward Resource
+## Edit the PlatformLogForward Resource for ClickHouse
 
 1. Log in to the **storage** cluster (the cluster that hosts ClickHouse).
 2. Open the `PlatformLogForward` resource:
@@ -62,7 +62,7 @@ Retention lives at `spec.clickhouse.ttl.*` on the `PlatformLogForward` resource.
 
 Save and exit. No pod restart is needed.
 
-## How Changes Take Effect
+## How ClickHouse Changes Take Effect
 
 1. The log-storage operator reconciles `platform-default` and regenerates the `aiops-logging-ttl-config` ConfigMap.
 2. The `razor` deployment reads the new ConfigMap on its next sync cycle (within a minute).
@@ -89,9 +89,25 @@ kubectl get platformlogforward platform-default -o jsonpath='{.spec.clickhouse.t
 
 If the output is empty after an upgrade, re-apply the values from the previous chart `values.yaml`.
 
-:::warning OpenSearch backend uses ISM policies, not PLF TTL
-On the **OpenSearch** backend, retention is controlled by Index State Management (ISM) policies, not by `spec.clickhouse.ttl`. The `razor-api` component ships default ISM policies and the operator applies them against the OpenSearch cluster at install time. To change OpenSearch retention, modify the ISM policies directly on the OpenSearch cluster. `spec.clickhouse.ttl` is ignored on OpenSearch deployments; the `clickhouse` sub-object only applies when `spec.externalStorage.type: clickhouse`.
-:::
+## OpenSearch and Elasticsearch retention
+
+The `spec.clickhouse.ttl` and `spec.clickhouse.coldTTL` fields apply only to ClickHouse. They do not configure OpenSearch or Elasticsearch.
+
+On **OpenSearch**, the ES-family initialization Job installs baseline ISM policies and Razor updates the policy age through the OpenSearch ISM API. On **Elasticsearch**, the same initialization Job installs baseline ILM policies and Razor updates the policy age through the Elasticsearch `_ilm` API.
+
+To inspect the active policies, run the command that matches the backend:
+
+```bash
+# OpenSearch
+curl -sk -u "$OS_USER:$OS_PASSWORD" \
+  "https://<opensearch-endpoint>/_plugins/_ism/policies/audit" | jq
+
+# Elasticsearch
+curl -sk -u "$ES_USER:$ES_PASSWORD" \
+  "https://<elasticsearch-endpoint>/_ilm/policy/audit" | jq
+```
+
+To change an ES-family platform default, update the corresponding policy through the supported platform retention flow or the backend policy API used by your operations process. Keep the policy names and index-template bindings intact. Do not apply ClickHouse `ttl`, `coldTTL`, or S3 tiered-policy fields to an ES-family PLF.
 
 ## Related Topics
 
