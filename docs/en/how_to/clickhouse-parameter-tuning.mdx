@@ -36,6 +36,47 @@ To set the thresholds explicitly in the merge patch, add these keys under `spec.
 
 These values match the ClickHouse 25.x defaults. Raising a threshold only postpones backpressure or rejection. It does not increase merge capacity, so monitor active parts, delayed inserts, rejected inserts, and merge backlog after any change.
 
+## Handle Too Many Partitions in One INSERT Block
+
+The part-count settings above do not control the number of distinct partitions touched by one `INSERT`. If a ClickHouse client or Vector sink reports an error like the following, configure `max_partitions_per_insert_block`.
+
+```text
+Code: 252. DB::Exception: Too many partitions for single INSERT block (more than 100).
+The limit is controlled by 'max_partitions_per_insert_block' setting.
+```
+
+This setting is a query profile limit. It is separate from `merge_tree/parts_to_throw_insert`, which reports `TOO_MANY_PARTS` when active parts accumulate. The error text identifies which limit was reached. A `Code: 252` value by itself is not enough to select a setting.
+
+For a backlog replay that must span more than 100 partitions in one request, save the following as `$workdir/max-partitions.yaml`. The example uses `1000` to provide headroom for a bounded replay. Choose a value that matches the replay window and monitor ClickHouse resource usage while it runs.
+
+```yaml
+spec:
+  configuration:
+    profiles:
+      admin/max_partitions_per_insert_block: "1000"
+      default/max_partitions_per_insert_block: "1000"
+```
+
+Apply the patch with the following command. Keep this setting out of the baseline merge tuning patch unless the workload is expected to replay historical data across many partitions.
+
+```bash
+kubectl -n cpaas-system patch chi cpaas-clickhouse \
+  --type=merge \
+  --patch-file="$workdir/max-partitions.yaml"
+```
+
+Set `POD` to a ClickHouse server Pod name, then verify the effective value using the same ClickHouse user that the writer uses, usually `admin` for the platform sink.
+
+```bash
+kubectl -n cpaas-system exec "$POD" -c clickhouse -- clickhouse-client -q "
+SELECT name, value
+FROM system.settings
+WHERE name = 'max_partitions_per_insert_block';
+"
+```
+
+Increasing this limit only allows a larger cross-partition `INSERT` block. It does not reduce the number of parts produced by the write or increase merge capacity. For historical audit replay, reduce the sink batch size or isolate stale events into a backlog sink when possible.
+
 ## Before You Begin
 
 Use a user account with permission to patch the CHI, inspect cluster-scoped ResourcePatch objects, and run commands in ClickHouse Pods. Sentry skips updates from identities that start with `system:`, including Kubernetes service accounts.
@@ -319,6 +360,9 @@ spec:
       admin/query_profiler_real_time_period_ns: null
       default/query_profiler_cpu_time_period_ns: null
       default/query_profiler_real_time_period_ns: null
+      # Include these keys if max-partitions.yaml was applied.
+      admin/max_partitions_per_insert_block: null
+      default/max_partitions_per_insert_block: null
     settings:
       background_pool_size: null
       global_profiler_cpu_time_period_ns: null
