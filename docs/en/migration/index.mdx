@@ -8,14 +8,14 @@ Migrate historical log, event, and audit data from the legacy Elasticsearch PVCs
 
 ## Do you need this?
 
-Historical data migration is optional. Once the new data path is live (see [Upgrade](../upgrade/legacy-elasticsearch.mdx)), it already carries every log, event, and audit record written from cutover onward. This migration only backfills the older data that still lives in the legacy Elasticsearch volumes.
+Historical data migration is optional. Once the new data path is live (see [Upgrade](../upgrade/fast-from-es.mdx)), it already carries every log, event, and audit record written from cutover onward. This migration only backfills the older data that still lives in the legacy Elasticsearch volumes.
 
-If you skip it, the data written before cutover stays only in the legacy Elasticsearch PVCs and is not queryable from ClickHouse or OpenSearch. Once those source PVCs and PVs are released (see [Upgrade](../upgrade/legacy-elasticsearch.mdx), "Retain the source volumes"), that historical data is gone for good. If your site does not need to query the pre-cutover history from the new storage, skip this chapter and release the source volumes once new-storage verification is complete.
+If you skip it, the data written before cutover stays only in the legacy Elasticsearch PVCs and is not queryable from ClickHouse or OpenSearch. Once those source PVCs and PVs are released, that historical data is gone for good. If your site does not need to query the pre-cutover history from the new storage, skip this chapter and release the source volumes once new-storage verification is complete.
 
 ## Prerequisites
 
 - The source is a Logging **4.3** Elasticsearch deployment. Migrating historical data to 4.4 is supported only from 4.3; other source versions are not supported yet.
-- The new data path is `Ready` (see [Upgrade](../upgrade/legacy-elasticsearch.mdx)).
+- The new data path is `Ready` (see [Upgrade](../upgrade/fast-from-es.mdx)).
 - The source Elasticsearch PVCs and PVs still exist and their protection is intact.
 - The migration worker image for this release. It is delivered separately from the Logging plugin package — contact Alauda technical support to obtain the image that matches your release. An image that does not match the installed Logging plugin version can fail to exit after data verification. Set it as `spec.image` below.
 - The migrated time range is within the retention of the target tables.
@@ -44,13 +44,14 @@ metadata:
 spec:
   image: <migration-worker-image>                         # Required; release-matched image from Alauda technical support, with registry and tag or digest
   source:
-    indexScope:                                           # Required, selects the historical indices to migrate
-      - "log-workload-*"
+    indexScope:                                           # Required; glob patterns combined with OR (not regex)
+      - "log-workload-*"                                  # Wildcard (*): all dates in a family
+      - "log-project-*"                                   # Or one project: "log-project-my-team-*"
       - "log-platform-*"
       - "log-system-*"
       - "log-kubernetes-*"
-      - "event-*"
-      - "audit-*"
+      - "event-*"                                         # Or month / single-char (?): "event-202608*", "event-202608??"
+      - "audit-*"                                         # Or exact date / range: "audit-20260825", "audit-2026082[0-5]"
   target:
     type: clickhouse                                      # Must match the PlatformLogForward
     secretRef:
@@ -80,13 +81,14 @@ metadata:
 spec:
   image: <migration-worker-image>                         # Required; release-matched image from Alauda technical support, with registry and tag or digest
   source:
-    indexScope:                                           # Required, selects the historical indices to migrate
-      - "log-workload-*"
+    indexScope:                                           # Required; glob patterns combined with OR (not regex)
+      - "log-workload-*"                                  # Wildcard (*): all dates in a family
+      - "log-project-*"                                   # Or one project: "log-project-my-team-*"
       - "log-platform-*"
       - "log-system-*"
       - "log-kubernetes-*"
-      - "event-*"
-      - "audit-*"
+      - "event-*"                                         # Or month / single-char (?): "event-202608*", "event-202608??"
+      - "audit-*"                                         # Or exact date / range: "audit-20260825", "audit-2026082[0-5]"
   target:
     type: opensearch                                      # Must match the PlatformLogForward
     secretRef:
@@ -107,8 +109,10 @@ kubectl apply -f legacy-es-migration.yaml
 </Tab>
 </Tabs>
 
+Each `source.indexScope` entry is a case-sensitive glob pattern (exact name, `*`, `?`, or `[...]`, not regex) matched with **OR** logic; hidden/system indices starting with `.` are skipped. For ClickHouse, only the seven ACP prefixes above are supported.
+
 :::tip
-Fallback for an already-uninstalled Cluster Plugin: if the legacy Cluster Plugin was uninstalled before this resource was created, the operator can no longer capture the source volumes for you. Add `source.pvcRefs` listing every retained PVC that backed the legacy Elasticsearch StatefulSets (`cpaas-elasticsearch`, `cpaas-elasticsearch-master`); find them with `kubectl -n cpaas-system get pvc` before they are released. Prefer creating the resource before uninstalling, which avoids this.
+Fallback for an already-uninstalled Cluster Plugin: if the legacy Cluster Plugin was uninstalled before this resource was created, the operator can no longer capture the source volumes for you. Add `source.pvcRefs` as a list of `{name: "<pvc-name>"}` entries covering every retained PVC that backed the legacy Elasticsearch StatefulSets (`cpaas-elasticsearch`, `cpaas-elasticsearch-master`); find them with `kubectl -n cpaas-system get pvc` before they are released. Prefer creating the resource before uninstalling, which avoids this.
 :::
 
 ## Wait for PrecaptureReady
@@ -121,7 +125,7 @@ kubectl -n cpaas-system get legacyesmigration platform-es-history -w
 
 Wait for the resource to reach `PrecaptureReady`. Data copy has not started at this phase.
 
-`PrecaptureReady` means the source is captured and the volumes are protected. Now uninstall the legacy Cluster Plugin: follow [Upgrade](../upgrade/legacy-elasticsearch.mdx), "Uninstall the legacy Elasticsearch Cluster Plugin", then return here. (If it was already uninstalled, the copy proceeds on its own.)
+`PrecaptureReady` means the migration input (precapture snapshot or PVC metadata fallback) has been selected and the controller is waiting for the legacy Elasticsearch workload to stop. Now uninstall the legacy Cluster Plugin (Phase 4 in [Upgrade](../upgrade/fast-from-es.mdx)), then return here. (If the legacy Cluster Plugin was already uninstalled, the copy proceeds on its own.)
 
 :::warning
 If the phase is `Blocked` or `Failed`, do not delete or recreate the migration resource, Jobs, source volumes, or new-storage data. Read the condition message and contact Alauda support.
