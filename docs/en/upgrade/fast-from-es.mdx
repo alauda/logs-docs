@@ -4,9 +4,9 @@ weight: 18
 
 # Fast Upgrade from Legacy Elasticsearch to OpenSearch via Quickstart Script
 
-This page covers the ES → OS migration path for clusters that currently run the legacy `chart-alauda-log-center` Elasticsearch stack (deployed via `AppRelease/logcenter`). The quickstart script stands up a parallel **OpenSearch** data path alongside the running legacy ES, and submits a `PlatformLogForward` carrying the `log.alauda.io/legacy-es-upgrade=true` annotation that activates the operator's legacy-ES handling (razor2 / Service switchover, PVC-delete-protection webhook, legacy-es-precapture Jobs, old-Kafka lag observer).
+This page covers Phase 1 of the ES → OS migration path for clusters that currently run the legacy `chart-alauda-log-center` Elasticsearch stack (deployed via `AppRelease/logcenter`). The quickstart script stands up a parallel **OpenSearch** data path alongside the running legacy ES, and submits a `PlatformLogForward` carrying the `log.alauda.io/legacy-es-upgrade=true` annotation that activates the operator's legacy-ES handling (razor2 / Service switchover, PVC-delete-protection webhook, legacy-es-precapture Jobs, old-Kafka lag observer).
 
-The script automates Phase 1 and this page documents the required hand-driven Phase 2–4 sequence: wait for legacy Kafka to drain and final precapture to complete, optionally prepare historical-data migration, then uninstall the legacy `logcenter` Cluster Plugin and verify the new data path before releasing source volumes.
+The script **only automates Phase 1**. Phases 2–4 — legacy Kafka drain, optional historical data migration (`LegacyESMigration`), uninstall of the legacy `logcenter` Cluster Plugin, and acceptance / PVC cleanup — are hand-driven in Section 7 below and are intentionally out of scope for the script.
 
 Pick this path when:
 
@@ -33,9 +33,9 @@ Pick this path when:
 
 **Phase 2–4 (hand-driven; the script does not touch these)**:
 
-- **Phase 2 — Wait for legacy Kafka drain and final precapture.** Keep the legacy data path running until `PlatformLogForward/platform-default` reports `LegacyESUpgradeCompleted` and `LegacyKafkaDrained` with `LagZero`; confirm new records are queryable from OpenSearch.
-- **Phase 3 — Decide on historical data.** Before uninstalling `logcenter`, optionally create `LegacyESMigration` and wait for `PrecaptureReady`. Skip this phase if pre-cutover history is not needed in OpenSearch.
-- **Phase 4 — Uninstall `logcenter` and complete migration.** Verify the Phase 2 and, when applicable, Phase 3 gates, and remove the legacy Cluster Plugin using the procedure below. If historical migration was selected in Phase 3, wait for `LegacyESMigration` to reach `Succeeded`; verify the data before releasing protected source volumes.
+- **Phase 2** — Wait for legacy Kafka consumer-group lag to reach zero (`LegacyKafkaDrained`) and for `PlatformLogForward/platform-default` to reach `LegacyESUpgradeCompleted`.
+- **Phase 3** — Optional: if historical data is needed in OpenSearch, create a `LegacyESMigration` CR while `logcenter` is still installed and wait for `PrecaptureReady` (see [Historical Data Migration](../migration/index.mdx)).
+- **Phase 4** — Uninstall the legacy `logcenter` Cluster Plugin. If `LegacyESMigration` was created in Phase 3, wait for it to reach `Succeeded` and verify the data; keep protected ES PVCs/PVs until cleanup is approved.
 
 ## 2. Prerequisites
 
@@ -132,7 +132,7 @@ The script prints a Phase 1 banner, then delegates to `install.sh` with a `PLF_T
 ./upgrade-from-es.sh install.env --render
 ```
 
-When the pipeline finishes, the script prints a summary of the Phase 2–4 procedure below. Legacy ES, legacy Kafka, legacy lanaya, and legacy razor are **not** touched anywhere in Phase 1 — they keep running so legacy lanaya can drain residual messages from legacy Kafka until the Phase 4 uninstall.
+When the pipeline finishes, the script prints a summary of Phases 2–4. Legacy ES, legacy Kafka, legacy lanaya, and legacy razor are **not** touched during Phase 1 — they keep running until the Phase 4 uninstall.
 
 ## 6. Verify Phase 1 completion
 
@@ -157,7 +157,7 @@ If this line never appears, the annotation on the PLF is not being read. Re-chec
 kubectl -n cpaas-system get job -l log.alauda.io/legacy-es-precapture=initial
 ```
 
-A `legacy-es-precapture-<hash>-initial` Job must be `1/1 Complete`. This Job snapshots legacy ES index metadata as the initial fallback artifact; a Phase 3 `LegacyESMigration` CR prefers the final precapture from Phase 2, then this initial snapshot, then PVC metadata fallback.
+A `legacy-es-precapture-<hash>-initial` Job must be `1/1 Complete`. This Job snapshots legacy ES index metadata for a later `LegacyESMigration` CR (the final precapture in Phase 2 takes precedence when available).
 
 ### 6.3 PLF scenario and condition
 
@@ -166,7 +166,7 @@ kubectl get plf platform-default -o jsonpath='{.status.scenario}{"\n"}'
 kubectl get plf platform-default -o jsonpath='{range .status.conditions[*]}[{.type}={.status}] {.reason}{"\n"}{end}'
 ```
 
-Scenario: `FreshOS`. `LegacyESUpgrade` condition present with reason `PipelineCutover` and message `new pipeline is serving traffic; waiting for old Kafka consumers to drain residual messages`. This is the Phase 1 → Phase 2 handoff point — Phase 1 is complete at this state, even though the PLF's `Ready` condition will **not** flip to `True` until the legacy Kafka consumers finish draining and final precapture completes in Phase 2.
+Scenario: `FreshOS`. `LegacyESUpgrade` condition present with reason `PipelineCutover` and message `new pipeline is serving traffic; waiting for old Kafka consumers to drain residual messages`. This is the Phase 1 → Phase 2 handoff point — `Ready` remains `False` until legacy Kafka drains and final precapture completes in Phase 2.
 
 ### 6.4 Legacy stack untouched
 
@@ -174,7 +174,7 @@ Scenario: `FreshOS`. `LegacyESUpgrade` condition present with reason `PipelineCu
 kubectl -n cpaas-system get pod -l 'app in (cpaas-elasticsearch,lanaya,razor)' --no-headers | awk '{print $1, $3}'
 ```
 
-Legacy ES / lanaya / razor pods are still `Running` so legacy lanaya can finish draining residual messages from legacy Kafka into legacy ES before the Phase 4 uninstall.
+Legacy ES / lanaya / razor pods are still `Running`; keep the legacy stack running until the Phase 4 uninstall.
 
 ### 6.5 New stack serving ingest
 
@@ -182,166 +182,15 @@ Legacy ES / lanaya / razor pods are still `Running` so legacy lanaya can finish 
 ./check.sh install.env
 ```
 
-`check.sh` verifies `OpenSearchCluster green`, `3 RdsTopic Active`, `aggregate-vector / razor Available`, and `opensearch-index-init Job Complete`. Check 1 (`PLF Ready=True`) fails with a non-zero exit during the Phase 1 → Phase 2 handoff until legacy Kafka finishes draining and final precapture completes in Phase 2; confirm checks 2–7 pass here, then rerun `./check.sh install.env` after Phase 2. Once `Ready=True`, the script surfaces the `log.alauda.io/legacy-es-upgrade=true` annotation and prints a reminder that "passing check does not mean the migration is complete". Continue with Section 7 below.
+`check.sh` checks `OpenSearchCluster green`, `3 RdsTopic Active`, `aggregate-vector / razor Available`, and `opensearch-index-init Job Complete`. Check 1 (`PLF Ready=True`) stays failed until Phase 2 drain and final precapture complete; continue with Section 7 below.
 
 ## 7. Next — Phase 2, 3, 4
 
-Phase 1 leaves the legacy Elasticsearch, Kafka, lanaya, and razor workloads running. Complete the following phases in order; do not uninstall `logcenter` before the Phase 2 gates and the optional Phase 3 precapture gate are satisfied.
+Complete the remaining phases in order (do not uninstall `logcenter` before Phase 2 and optional Phase 3 complete):
 
-### Phase 2 — Wait for legacy Kafka drain and final precapture
-
-Legacy `lanaya` continues consuming residual messages from the legacy Kafka into legacy Elasticsearch. Wait until the `PlatformLogForward` is `Ready` with `LegacyESUpgrade` condition `True` and reason `LegacyESUpgradeCompleted`. The final precapture completes at this point, or the operator records a `PrecaptureSizeLimit` fallback.
-
-Confirm that the old Kafka consumer lag is zero (`True/LagZero` means drained):
-
-```bash
-kubectl get platformlogforward platform-default \
-  -o jsonpath='{range .status.conditions[?(@.type=="LegacyKafkaDrained")]}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
-```
-
-Also inspect all relevant conditions:
-
-```bash
-kubectl get platformlogforward platform-default \
-  -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
-```
-
-Before continuing, confirm that new log, event, and audit records are queryable from OpenSearch. Legacy ES, Kafka, lanaya, and razor must remain running until the Phase 4 uninstall.
-
-### Phase 3 — Decide on historical data
-
-Uninstalling `logcenter` is the point of no return for automatic live precapture and PVC discovery. If pre-cutover history is needed in OpenSearch, create the `LegacyESMigration` resource now, while `logcenter` is still installed, and wait for `PrecaptureReady`. Data copying does not start at this phase. Follow [Historical Data Migration](../migration/index.mdx), then return here for Phase 4.
-
-If pre-cutover history is not needed in OpenSearch, skip this phase and continue to Phase 4.
-
-### Phase 4 — Uninstall the legacy Elasticsearch Cluster Plugin \{#uninstall-legacy-elasticsearch}
-
-:::warning
-Uninstalling `logcenter` is irreversible for pre-cutover historical data if you did not set up `LegacyESMigration` in Phase 3. Before uninstalling, verify all of the following:
-
-- `PlatformLogForward/platform-default` is `Ready` with `LegacyESUpgradeCompleted`.
-- `LegacyKafkaDrained` is present with `True/LagZero`.
-- Legacy Elasticsearch PVC/PV protection is intact and has not been modified (every legacy ES PVC and PV carries `log.alauda.io/legacy-es-data-protected=true`, `helm.sh/resource-policy=keep`, and `skip-sync=true`, each bound PV has `Retain` reclaim policy with no `deletionTimestamp`, and the protection webhook `validate-legacy-es-data-delete.log.alauda.io` has `failurePolicy: Fail`).
-- If historical migration was selected, `LegacyESMigration` is `PrecaptureReady`.
-
-Any PVC/PV protection failure is a hard stop. Do not modify or delete logagent or its dependencies; contact Alauda support.
-:::
-
-Check legacy ES PVC/PV protection and the validating webhook on the workload cluster:
-
-```bash
-kubectl -n cpaas-system get pvc -l 'service_name in (cpaas-elasticsearch,cpaas-elasticsearch-master)' \
-  -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.volumeName}{"\t"}{.metadata.labels.log\.alauda\.io/legacy-es-data-protected}{"\t"}{.metadata.annotations.helm\.sh/resource-policy}{"\t"}{.metadata.annotations.skip-sync}{"\n"}{end}'
-kubectl get pv -l log.alauda.io/legacy-es-data-protected=true \
-  -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.persistentVolumeReclaimPolicy}{"\t"}{.metadata.deletionTimestamp}{"\t"}{.metadata.annotations.helm\.sh/resource-policy}{"\t"}{.metadata.annotations.skip-sync}{"\n"}{end}'
-kubectl get validatingwebhookconfiguration -o yaml | grep -A20 'validate-legacy-es-data-delete.log.alauda.io'
-```
-
-Run the following two deletes in order without interruption. Do not wait for `ModuleInfo` to disappear, check `AppRelease`, or perform another check between them.
-
-**On the `global` cluster**, set `CLUSTER` to the workload cluster name as registered in the `global` cluster (use `global` when upgrading the `global` cluster itself):
-
-```bash
-set -euo pipefail
-
-CLUSTER="<workload-cluster-name>"   # workload cluster name in the global cluster
-
-# Resolve the ModuleInfo to operate on. An ambiguous result is an error.
-MODULE_INFOS="$(kubectl get moduleplugin logcenter \
-  -o jsonpath="{range .status.installed[?(@.cluster==\"$CLUSTER\")]}{.name}{'\n'}{end}" | sed '/^$/d')"
-MODULE_COUNT="$(printf '%s\n' "$MODULE_INFOS" | sed '/^$/d' | wc -l | tr -d ' ')"
-if [ "$MODULE_COUNT" -gt 1 ]; then
-  echo "More than one logcenter ModuleInfo exists for cluster $CLUSTER; stop and contact support." >&2
-  exit 1
-fi
-
-if [ "$MODULE_COUNT" -eq 1 ]; then
-  MODULE_INFO="$MODULE_INFOS"
-  MODULE_VERSION="$(kubectl get moduleinfo "$MODULE_INFO" -o jsonpath='{.spec.version}')"
-  MODULE_CONFIG="logcenter-${MODULE_VERSION}"
-
-  # Back up the current management objects before changing them.
-  kubectl get moduleinfo "$MODULE_INFO" -o yaml > moduleinfo-logcenter.backup.yaml
-  kubectl get moduleplugin logcenter -o yaml > moduleplugin-logcenter.backup.yaml
-  kubectl get moduleconfig "$MODULE_CONFIG" -o yaml > moduleconfig-logcenter.backup.yaml
-
-  # Clear discovery flags to bypass the logagent dependency check.
-  kubectl patch moduleplugin logcenter --type=merge -p '{"spec":{"labelCluster":""}}'
-  kubectl patch moduleconfig "$MODULE_CONFIG" --type=merge -p '{"spec":{"labelCluster":""}}'
-
-  # Return as soon as the delete request is accepted; do not wait here.
-  kubectl delete moduleinfo "$MODULE_INFO" --ignore-not-found --wait=false
-else
-  echo "No logcenter ModuleInfo found for cluster $CLUSTER; continuing to verify the install record."
-fi
-```
-
-**Immediately switch to the workload cluster** and delete the per-cluster install record. Do not run a wait or verification first:
-
-```bash
-kubectl delete clusterplugininstance logcenter --ignore-not-found
-```
-
-Switch back to the `global` cluster and wait for the legacy data path to be removed:
-
-```bash
-CLUSTER="<workload-cluster-name>"
-MODULE_INFOS="$(kubectl get moduleplugin logcenter \
-  -o jsonpath="{range .status.installed[?(@.cluster==\"$CLUSTER\")]}{.name}{'\n'}{end}" | sed '/^$/d')"
-MODULE_INFO="$(printf '%s\n' "$MODULE_INFOS" | sed -n '1p')"
-
-if [ -n "$MODULE_INFO" ]; then
-  kubectl wait --for=delete "moduleinfo/$MODULE_INFO" --timeout=10m
-else
-  echo "No ModuleInfo remains for cluster $CLUSTER."
-fi
-```
-
-Switch to the workload cluster and wait for the legacy `AppRelease` to be removed:
-
-```bash
-kubectl -n cpaas-system wait --for=delete "apprelease/logcenter" --timeout=10m
-```
-
-Wait 60 seconds, then verify that the resources stayed gone.
-
-**On the `global` cluster**:
-
-```bash
-kubectl get moduleinfo -l 'cpaas.io/module-name=logcenter,cpaas.io/cluster-name=<workload-cluster-name>' --ignore-not-found
-```
-
-**On the workload cluster**:
-
-```bash
-kubectl get clusterplugininstance logcenter --ignore-not-found
-kubectl -n cpaas-system get apprelease logcenter --ignore-not-found
-kubectl -n cpaas-system get statefulset cpaas-elasticsearch --ignore-not-found
-```
-
-Confirm that the stable entry-point resources remain:
-
-```bash
-kubectl -n cpaas-system get service razor
-kubectl -n cpaas-system get ingress razor
-```
-
-:::tip
-Resource reappearance handling:
-
-- If `ClusterPluginInstance/logcenter` reappears, delete it first, then delete any new `ModuleInfo`, and repeat the 60-second check.
-- Do not restore the cleared discovery fields manually.
-- `AppRelease/logcenter` removal must complete. Do not remove finalizers; contact Alauda support.
-- If the `global` cluster sequence fails before `ModuleInfo` deletion, fix the failure and rerun the `global` sequence. Do not run the workload-cluster sequence for that attempt.
-:::
-
-### Retain the source volumes \{#retain-the-source-volumes}
-
-Keep the protected legacy Elasticsearch PVCs and PVs until new-storage verification is complete and cleanup is approved. Do not remove their protection, and do not delete the PVCs or PVs.
-
-Only the Elasticsearch PVCs and PVs are retained by this upgrade. Legacy Kafka and ZooKeeper volumes are not retained.
-
-If `LegacyESMigration` was created in Phase 3, the worker starts copying after the Cluster Plugin is gone. Return to [Historical Data Migration](../migration/index.mdx) to wait for `Succeeded` and verify the data before these volumes are released.
+- **Phase 2 — Observe legacy Kafka drain and wait for `LegacyESUpgradeCompleted`.** Keep the legacy stack running while legacy `lanaya` drains residual messages from the old Kafka. Wait until `PlatformLogForward/platform-default` reports `LegacyKafkaDrained` (`True/LagZero`) and `LegacyESUpgradeCompleted`, and confirm new log, event, and audit records are queryable from OpenSearch.
+- **Phase 3 — Optional: prepare historical data migration.** If pre-cutover history is needed in OpenSearch, create a `LegacyESMigration` CR while `logcenter` is still installed and wait for `PrecaptureReady` (see [Historical Data Migration](../migration/index.mdx)). Skip this phase if historical data is not needed.
+- **Phase 4 — Uninstall `logcenter` and finish.** Verify Phase 2/3 gates and legacy ES PVC/PV protection, then uninstall the legacy `logcenter` Cluster Plugin. If `LegacyESMigration` was created in Phase 3, wait for it to reach `Succeeded` and verify the data. Keep the protected legacy Elasticsearch PVCs and PVs until verification and cleanup are approved.
 
 ## 8. Troubleshooting
 

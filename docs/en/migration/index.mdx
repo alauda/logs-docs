@@ -10,7 +10,7 @@ Migrate historical log, event, and audit data from the legacy Elasticsearch PVCs
 
 Historical data migration is optional. Once the new data path is live (see [Upgrade](../upgrade/fast-from-es.mdx)), it already carries every log, event, and audit record written from cutover onward. This migration only backfills the older data that still lives in the legacy Elasticsearch volumes.
 
-If you skip it, the data written before cutover stays only in the legacy Elasticsearch PVCs and is not queryable from ClickHouse or OpenSearch. Once those source PVCs and PVs are released (see [Upgrade](../upgrade/fast-from-es.mdx), [Retain the source volumes](../upgrade/fast-from-es.mdx#retain-the-source-volumes)), that historical data is gone for good. If your site does not need to query the pre-cutover history from the new storage, skip this chapter and release the source volumes once new-storage verification is complete.
+If you skip it, the data written before cutover stays only in the legacy Elasticsearch PVCs and is not queryable from ClickHouse or OpenSearch. Once those source PVCs and PVs are released, that historical data is gone for good. If your site does not need to query the pre-cutover history from the new storage, skip this chapter and release the source volumes once new-storage verification is complete.
 
 ## Prerequisites
 
@@ -44,14 +44,14 @@ metadata:
 spec:
   image: <migration-worker-image>                         # Required; release-matched image from Alauda technical support, with registry and tag or digest
   source:
-    indexScope:                                           # Required; OR-combined glob patterns
-      - "log-workload-*"                                  # Or one date: "log-workload-20260815", or a month: "log-workload-202608*"
-      - "log-project-*"                                   # Narrow to one project: "log-project-<project-name>-*"
+    indexScope:                                           # Required; glob patterns combined with OR (not regex)
+      - "log-workload-*"                                  # Wildcard (*): all dates in a family
+      - "log-project-*"                                   # Or one project: "log-project-my-team-*"
       - "log-platform-*"
       - "log-system-*"
       - "log-kubernetes-*"
-      - "event-*"                                         # Or single-char glob: "event-202608??"
-      - "audit-*"                                         # Or date range: "audit-2026082[0-5]"
+      - "event-*"                                         # Or month / single-char (?): "event-202608*", "event-202608??"
+      - "audit-*"                                         # Or exact date / range: "audit-20260825", "audit-2026082[0-5]"
   target:
     type: clickhouse                                      # Must match the PlatformLogForward
     secretRef:
@@ -81,14 +81,14 @@ metadata:
 spec:
   image: <migration-worker-image>                         # Required; release-matched image from Alauda technical support, with registry and tag or digest
   source:
-    indexScope:                                           # Required; OR-combined glob patterns
-      - "log-workload-*"                                  # Or one date: "log-workload-20260815", or a month: "log-workload-202608*"
-      - "log-project-*"                                   # Narrow to one project: "log-project-<project-name>-*"
+    indexScope:                                           # Required; glob patterns combined with OR (not regex)
+      - "log-workload-*"                                  # Wildcard (*): all dates in a family
+      - "log-project-*"                                   # Or one project: "log-project-my-team-*"
       - "log-platform-*"
       - "log-system-*"
       - "log-kubernetes-*"
-      - "event-*"                                         # Or single-char glob: "event-202608??"
-      - "audit-*"                                         # Or date range: "audit-2026082[0-5]"
+      - "event-*"                                         # Or month / single-char (?): "event-202608*", "event-202608??"
+      - "audit-*"                                         # Or exact date / range: "audit-20260825", "audit-2026082[0-5]"
   target:
     type: opensearch                                      # Must match the PlatformLogForward
     secretRef:
@@ -109,20 +109,7 @@ kubectl apply -f legacy-es-migration.yaml
 </Tab>
 </Tabs>
 
-### Supported `source.indexScope` patterns
-
-`source.indexScope` is a required, immutable list of one or more non-empty patterns. The entries use Go `filepath.Match` glob syntax and are combined with **OR** logic: an index is selected when it matches any entry. Matching is case-sensitive and covers the full index name; patterns are not regular expressions, and `!` or `-` exclusion syntax is not supported. Admission verifies only that the list and its entries are non-empty; malformed glob syntax (such as an unclosed `[`) or a scope that matches no source index causes controller reconciliation to block/error.
-
-Supported forms include:
-
-- An exact index name, such as `"audit-20260825"`.
-- `*` for zero or more characters, such as `"log-workload-*"`, `"log-project-*"`, `"log-platform-*"`, `"log-system-*"`, `"log-kubernetes-*"`, `"event-*"`, or `"audit-*"`. A bare `"*"` selects all eligible non-system indices.
-- `?` for one character, such as `"event-202608??"`.
-- `[...]` character classes or ranges, such as `"audit-2026082[0-5]"`.
-
-ACP 4.3 legacy Elasticsearch daily indices use the `<family>-YYYYMMDD` format (and `log-project-<project-name>-YYYYMMDD` for project-isolated workload logs). For example, use `"log-workload-20260815"` for one day, `"log-workload-202608*"` for a month prefix, `"audit-2026082[0-5]"` for a date range, or `"log-project-<project-name>-*"` for one project. Indices whose names start with `.` or whose `index.hidden=true` are always skipped, including when `"*"` is used.
-
-For a ClickHouse target, materialization is supported for the six product tables only: `log-workload-*` and `log-project-*` go to `log_workload`; `log-platform-*`, `log-kubernetes-*`, `log-system-*`, `event-*`, and `audit-*` go to their corresponding product tables. Indices with other or custom prefixes are rejected during ClickHouse materialization, so avoid a bare `"*"` on ClickHouse when the legacy cluster contains unrelated indices. Choose the scope before creation because it cannot be changed afterward.
+Each `source.indexScope` entry is a case-sensitive glob pattern (exact name, `*`, `?`, or `[...]`, not regex) matched with **OR** logic; hidden/system indices starting with `.` are skipped. For ClickHouse, only the seven ACP prefixes above are supported.
 
 :::tip
 Fallback for an already-uninstalled Cluster Plugin: if the legacy Cluster Plugin was uninstalled before this resource was created, the operator can no longer capture the source volumes for you. Add `source.pvcRefs` as a list of `{name: "<pvc-name>"}` entries covering every retained PVC that backed the legacy Elasticsearch StatefulSets (`cpaas-elasticsearch`, `cpaas-elasticsearch-master`); find them with `kubectl -n cpaas-system get pvc` before they are released. Prefer creating the resource before uninstalling, which avoids this.
@@ -138,7 +125,7 @@ kubectl -n cpaas-system get legacyesmigration platform-es-history -w
 
 Wait for the resource to reach `PrecaptureReady`. Data copy has not started at this phase.
 
-`PrecaptureReady` means the migration input (precapture snapshot or PVC metadata fallback) has been selected and the controller is waiting for the legacy Elasticsearch workload to stop. Complete the plugin uninstall in [Phase 4 — Uninstall the legacy Elasticsearch Cluster Plugin](../upgrade/fast-from-es.mdx#uninstall-legacy-elasticsearch), then return here; once legacy Elasticsearch pods are gone, the controller validates the PVCs and starts copying. (If the legacy Cluster Plugin was already uninstalled, the copy proceeds on its own.)
+`PrecaptureReady` means the migration input (precapture snapshot or PVC metadata fallback) has been selected and the controller is waiting for the legacy Elasticsearch workload to stop. Now uninstall the legacy Cluster Plugin (Phase 4 in [Upgrade](../upgrade/fast-from-es.mdx)), then return here. (If the legacy Cluster Plugin was already uninstalled, the copy proceeds on its own.)
 
 :::warning
 If the phase is `Blocked` or `Failed`, do not delete or recreate the migration resource, Jobs, source volumes, or new-storage data. Read the condition message and contact Alauda support.
