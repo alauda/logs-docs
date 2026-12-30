@@ -86,6 +86,24 @@ When checking logging plugin docs against the live console, these same-origin en
 - Prefer tightening or clarifying awkward English over rewriting a page wholesale unless the user asked for a rewrite.
 - Only add MDX component imports when the page actually needs them.
 
+## Link validation
+
+When a changed page contains links, validate every link before finishing the change.
+
+- Check Markdown links, MDX links, image paths, and raw `href` values in the changed files. Do not inspect generated `dist/` files as source content.
+- Resolve relative links from the source file and confirm that the target exists with the expected case. Check fragment links against the target heading or explicit anchor.
+- For links to another page in this site, run `yarn build` and confirm that the target source page produces the route used by the link.
+- For `http` and `https` links, follow redirects and use a timeout. A `2xx` or `3xx` response is valid. If `HEAD` is rejected, retry with `GET`. Treat `401`, `403`, `429`, timeouts, TLS failures, and blocked network access as unverified and record them for review.
+- Recheck links after moving or renaming a page. Fix broken or unresolved links before opening the PR, or document why a link could not be verified.
+
+## Unresolved wording
+
+Surface unclear or unconfirmed content instead of silently filling in the gap.
+
+- Report descriptions marked as `TBD`, `TODO`, `待确认`, or similar, as well as wording that is vague without a defined condition or source.
+- Report each item with its file, heading or line, the original wording, why it is unclear, and the fact or decision needed to resolve it.
+- Do not replace an unresolved statement with an assumption. Keep the item in the final response even when the rest of the documentation change is complete.
+
 ## API doc rules
 
 - Thin API pages usually contain `i18n.title` plus one or more `<OpenAPIPath path="..."/>` entries.
