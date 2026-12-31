@@ -185,6 +185,13 @@
       "generation_method": "ai_agent_reading",
       "updated_at": "2026-11-23T07:00:20Z"
     },
+    "docs/en/how_to/collect-pod-metadata.mdx": {
+      "sha256": "d16a351a8f04e3fefbcddd019197e88a5126d85fe064a477763aa7f3a7ffa166",
+      "size": 8085,
+      "description": "Explains why standard container logs in Kafka have empty `pod_labels` and `pod_annotations` by default. Shows how to check `ClusterLogCollect.spec.metadata`, interpret include and exclude rules, inspect optional fields and size limits, verify a new record, and restore an earlier policy. Covers plugin configuration limits and differences for Pod file logs and out-of-memory records.",
+      "generation_method": "ai_agent_reading",
+      "updated_at": "2026-12-31T08:29:18Z"
+    },
     "docs/en/how_to/index.mdx": {
       "sha256": "6ec39d9cde11b3b60ae9607c0686e5b00ee90eae953d605af598bcf89687adbc",
       "size": 43,
@@ -205,6 +212,13 @@
       "description": "Step-by-step instructions for shipping platform logs out to long-term storage to satisfy compliance retention, distinct from ClickHouse's native S3 cold storage. Two deployment recipes are given: a `log-exporter` Deployment plus `log-exporter-config` ConfigMap that consumes from Kafka (via the `razor consumer` command) and writes either to a hostPath-mounted NFS directory (`/cpaas/data/logarchive`) or to an S3 bucket (`log-export-s3-secret` Secret with base64 credentials, `s3forcepathstyle`, configurable bucket/endpoint/region). Includes scope toggles for system/workload/kubernetes/platform logs, output knobs (`max_size`, `compression` none/zlib/gzip, `file_type` txt/csv/json, `TimePrefixed` layout), and how to fetch alpine and razor image addresses with `kubectl get daemonset nevermore` and `kubectl get deployment razor`.",
       "generation_method": "ai_agent_reading",
       "updated_at": "2026-05-16T09:37:46Z"
+    },
+    "docs/en/how_to/log_forward.mdx": {
+      "sha256": "2f9ad08b31ed898db6b7c291317f3600b684323467a105b8f5c5a61ea0c4c0db",
+      "size": 10864,
+      "description": "Shows how to forward logs from Kafka to an external destination with `LogForward` on the storage cluster. Includes a namespace and Pod label selector, matching and nonmatching examples, Kafka, OpenSearch, HTTP and syslog outputs, and checks for readiness and delivery.",
+      "generation_method": "ai_agent_reading",
+      "updated_at": "2026-12-31T08:29:18Z"
     },
     "docs/en/how_to/log_integration.mdx": {
       "sha256": "1d9d27bc708080b511641db0143cc3b51edc72e7cde6ac492f617545a8d32e85",

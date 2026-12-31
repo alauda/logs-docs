@@ -1,0 +1,137 @@
+---
+weight: 34
+---
+
+# Collect Pod Labels and Annotations in Container Logs
+
+With the default collection policy, logs from container standard output and standard error reach Kafka with empty `pod_labels` and `pod_annotations` objects (`{}`), even when the Pod has labels and annotations. Check which keys the collector includes on each cluster that runs your workloads before using those keys to filter forwarded logs.
+
+Logs collected from files inside Pods always have empty objects for both fields. The collector generates out-of-memory (OOM) records separately and copies Pod labels directly into them, regardless of the selection rules below.
+
+## Check the collector
+
+Sign in with `ac login` as a platform administrator and select the cluster that runs the workload. Check the labels and annotations on a Pod that produces application logs. Replace `<namespace>` and `<pod>` with its namespace and name.
+
+```bash
+ac -n <namespace> describe pod <pod>
+```
+
+Choose keys from the **Labels** and **Annotations** sections. Check the existing cluster-scoped `ClusterLogCollect` resource.
+
+```bash
+ac get clusterlogcollect nevermore -o yaml
+```
+
+- Check that `spec.targetStorage.type` is `standard` (the default). New installations with ClickHouse, OpenSearch, or external Elasticsearch all use this format. If the value is `legacyes`, the collector uses a different record format and this procedure does not apply.
+- For application logs, check that `spec.dataSource.log.workload` is `true` (the default).
+- Look for `spec.metadata`. If the section is absent, the collector selects no Pod labels or annotations.
+
+## Check the metadata policy \{#check-the-metadata-policy}
+
+:::warning Collector plugin configuration
+The `logagent` chart manages `ClusterLogCollect/nevermore` and does not expose `spec.metadata` as a chart value. Setting `clc.metadata` in a `ModuleInfo` override has no effect. Plugin upgrades or configuration changes can overwrite direct edits to the resource. Verify the active policy after each change before relying on label filters.
+:::
+
+The policy applies across the cluster. Include only keys that are safe to send to Kafka and to any external destinations. Annotations can contain sensitive values. The collector also copies the selected metadata into the `log` JSON string, so removing a top-level field during forwarding can leave another copy in the record.
+
+In the following `ClusterLogCollect` excerpt, the policy belongs under `spec.metadata`. Leave the resource's top-level `metadata` unchanged.
+
+If you manage the `ClusterLogCollect` manifest directly, save the current policy before updating the manifest. Merge the lists with your current settings, preserving existing exclusions, optional fields, and keys used for forwarding. Apply the complete manifest to the collector cluster.
+
+```yaml
+spec:
+  metadata:
+    podLabels:
+      include:
+        - app.kubernetes.io/name
+        - environment
+    podAnnotations:
+      include:
+        - "ops.example.com/*"
+      exclude:
+        - ops.example.com/contact
+    extraFields:
+      - containerImage
+      - podPhase
+```
+
+When this policy is active, the collector includes two label keys and all annotations under `ops.example.com/` except `ops.example.com/contact`. It also adds the container image and Pod phase when available.
+
+### Key selection rules
+
+- Configure `podLabels` and `podAnnotations` independently. An omitted or empty `include` list selects no keys. Setting only `exclude` leaves the object empty.
+- Each list accepts up to 64 distinct keys or patterns. A pattern can contain up to four `*` wildcards. Do not use consecutive wildcards (`**`). To select all keys for one object, set its `include` to `["*"]`. A matching `exclude` always takes precedence.
+- Each object has a separate **32 KiB** limit after JSON encoding. The collector considers exact matches first, then wildcard matches in key order. It skips a key if adding it would exceed the limit. List keys used for forwarding explicitly, even when you also include `"*"`.
+
+### Optional fields
+
+Use any combination of these values in `extraFields`. The collector omits a field when its value is unavailable.
+
+| Configuration value | Kafka field | Value |
+| --- | --- | --- |
+| `containerImage` | `container_image` | Container image name |
+| `containerImageID` | `container_image_id` | Image ID reported by the container runtime |
+| `podPhase` | `pod_phase` | Pod phase, such as `Running` |
+| `podQOSClass` | `pod_qos_class` | Pod quality of service class, such as `Burstable` |
+
+## Fields in standard container logs
+
+The following fields help identify a standard container log record in Kafka. They do not require `extraFields`. Storage and forwarding pipelines can change the record before it reaches the destination.
+
+| Purpose | Fields |
+| --- | --- |
+| Locate the Pod | `cluster`, `node`, `namespace`, `workload`, `pod_name`, `pod_id` (Pod UID), `pod_ip` |
+| Identify the container | `container_name`, `container_type`, `container_id`, `container_id8` (first eight characters of the ID) |
+| Find the message | `timestamp` (Unix nanoseconds), `log_data` (message), `size`, `paths` and `file_name` (output stream) |
+| Identify and route the record | `id`, `trace_id`, `source`, `table`, `index_prefix` |
+| Inspect metadata | `pod_labels`, `pod_annotations`, `log` (JSON snapshot) |
+
+The collector also includes `application`, `project`, `product`, and `component` when available.
+
+## Verify the collected metadata \{#verify-the-collected-metadata}
+
+On the collector cluster, check that the operator has processed the current configuration.
+
+```bash
+ac get clusterlogcollect nevermore -o custom-columns='GENERATION:.metadata.generation,OBSERVED:.status.observedGeneration,READY:.status.conditions[?(@.type=="Ready")].status'
+```
+
+Wait until `OBSERVED` matches `GENERATION` and `READY` is `True`. If the values do not converge, inspect the conditions with `ac describe clusterlogcollect nevermore` and correct any rejected settings.
+
+Check the configuration sent to the collector.
+
+```bash
+ac -n cpaas-system get configmap cluster-log-collect-target -o jsonpath='{.data.target\.json}{"\n"}'
+```
+
+Confirm that the `metadata` object matches the policy in `spec.metadata`. If it differs, recheck the active `ClusterLogCollect` and its status.
+
+For an end-to-end check, choose a Pod with the labels and annotations in your policy. Have the application write a distinctive new line to standard output. Use an authorized Kafka consumer or an existing JSON forwarding destination that preserves these fields. Find the line by `pod_name` and `log_data`.
+
+For example, a Pod with the labels `app.kubernetes.io/name=checkout` and `environment=production` and the annotation `ops.example.com/owner=payments` produces a record like this excerpt.
+
+```json
+{
+  "pod_name": "checkout-7b9c6d4f5d-abcde",
+  "log_data": "checkout metadata test",
+  "pod_labels": {
+    "app.kubernetes.io/name": "checkout",
+    "environment": "production"
+  },
+  "pod_annotations": {
+    "ops.example.com/owner": "payments"
+  },
+  "container_image": "registry.example.com/checkout:1.0",
+  "pod_phase": "Running"
+}
+```
+
+If the Pod also has an `ops.example.com/contact` annotation, confirm that it is absent from `pod_annotations`. If an expected key is missing, check the Pod's actual keys, the exclusion rules, and the size limit. Earlier records keep their original metadata.
+
+If a forwarding filter removes `pod_labels`, check the record before the filter or [test delivery with matching and nonmatching Pods](./log_forward.mdx#filter-container-logs-by-pod-label).
+
+## Restore the previous policy
+
+If you changed a `LogForward` selector for this policy, restore its previous settings on the storage cluster first. Removing a label that a selector still requires stops matching records from reaching that input.
+
+If you manage the collector manifest directly, restore the saved `spec.metadata` settings in that manifest. Remove the section if it was originally absent. Apply the updated manifest to the collector cluster. Repeat the verification with a new log line.
