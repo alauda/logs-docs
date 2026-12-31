@@ -4,20 +4,18 @@ weight: 35
 
 # How to Forward Logs to an External System with LogForward
 
-The **`LogForward`** custom resource lets tenants forward the platform's log stream to an external system (Elasticsearch, OpenSearch, Loki, syslog, HTTP, ClickHouse, Kafka, console, or an advanced-sink escape hatch), independently of the platform's built-in storage operator. Each CR reads the platform's Kafka topics and produces one Vector Deployment.
+Platform administrators can use `LogForward` to send a copy of ACP logs to Elasticsearch, OpenSearch, Loki, syslog, HTTP, ClickHouse, Kafka, or a console. You can also configure an advanced sink. For each `LogForward`, the operator creates a Vector Deployment that reads from Kafka and sends records to one destination.
 
-`LogForward` is separate from and does not replace the platform's storage pipeline. Records still land in the storage cluster's ClickHouse, OpenSearch, or Elasticsearch as usual; `LogForward` produces an additional copy.
-
-The authoritative CRD source is `api/v1alpha1/logforward_types.go` in `log-storage-operator`. The samples below are trimmed from `config/samples/logforward_*.yaml`.
+The storage pipeline continues to write records to ClickHouse, OpenSearch, or Elasticsearch.
 
 ## Prerequisites
 
-- The storage cluster the tenant lives on has **Alauda Container Platform Log Storage Management** installed and `PlatformLogForward/platform-default` is `Ready`. See [Installation](../install/index.mdx).
+- The storage cluster has **Alauda Container Platform Log Storage Management** installed and `PlatformLogForward/platform-default` is `Ready`. See [Installation](../install/index.mdx).
 - The external destination is reachable from the storage cluster's `cpaas-system` namespace.
 - Any Secret referenced by `spec.output.authSecretRef` or `spec.output.tls.caSecretRef` lives in `cpaas-system`. The webhook rejects a `LogForward` that references Secrets in any other namespace.
 
 :::warning `LogForward` lives in `cpaas-system` only
-The admission webhook `validate-lf.log.alauda.io` rejects any `LogForward` created outside `cpaas-system`. This is a hard constraint from Bug 205 (zero-touch operator ns): the operator only reconciles Vector Deployments and Secrets in its operand namespace, and cross-namespace secret plumbing was deliberately removed. The platform administrator, not the tenant, is expected to author each `LogForward`.
+Create the `LogForward` in `cpaas-system` on the storage cluster. The admission webhook rejects other namespaces.
 :::
 
 ## Spec shape
@@ -30,6 +28,48 @@ Every `LogForward` has four sections:
 - `spec.output` — exactly one sink. `type` picks the sink and the matching type-specific block carries its parameters; the shared `endpoint`, `authSecretRef`, and `tls` fields sit at the output's top level.
 
 ## Common Recipes
+
+### Filter container logs by Pod label \{#filter-container-logs-by-pod-label}
+
+On each collector cluster, [verify that new log records contain the Pod labels](./collect-pod-metadata.mdx#verify-the-collected-metadata) you want to match. By default, standard container logs have an empty `pod_labels` object. `LogForward` checks the Kafka record and does not look up the Pod in Kubernetes.
+
+The example requires `app.kubernetes.io/name=checkout` and `environment=production`. If either key is missing, check the [collector policy](./collect-pod-metadata.mdx#check-the-metadata-policy) before you add the selector. A selector that requires an absent label blocks delivery through that input.
+
+Sign in with `ac login` as a platform administrator and select the storage cluster. Find the existing `LogForward` that sends logs to your destination.
+
+```bash
+ac -n cpaas-system get logforward
+```
+
+Replace `<name>` with the resource name. In the editor, save a copy of the current input selector before changing it.
+
+```bash
+ac -n cpaas-system edit logforward <name>
+```
+
+In the relevant `spec.inputs` entry, merge `podLabels.matchLabels` into the existing `selector`. Keep the input name, namespace restrictions, and any existing label requirements. This example shows one input for the `shop` namespace.
+
+```yaml
+spec:
+  inputs:
+    - name: shop-logs
+      type: log
+      selector:
+        namespaces:
+          include: [shop]
+        podLabels:
+          matchLabels:
+            app.kubernetes.io/name: checkout
+            environment: production
+```
+
+Save the resource and [verify readiness](#verify). This input requires the namespace and **both** labels to match. Logs collected from files inside Pods have empty `pod_labels` and cannot match this selector.
+
+To test the example, have two Pods in `shop` write distinct messages to standard output. Both Pods must have `app.kubernetes.io/name=checkout`. Use one Pod labeled `environment=production` and one labeled `environment=staging`. Look for the messages at the destination, even if a later `prune` filter removes `pod_labels`.
+
+- Only the production message should arrive through this input.
+- If neither arrives, check the incoming `pod_labels` values and namespace, even if `LogForward` reports `Ready=True`.
+- If both arrive, check whether another input or `LogForward` sends logs to the same destination.
 
 ### Mirror the platform's log and audit streams to a user Kafka
 
@@ -145,7 +185,7 @@ vector's http sink refuses to start with both `[sinks.output.auth]` and a `heade
 - Basic auth: set `authSecretRef`, leave `http.headers` without an `Authorization` entry.
 - API token / JWT: leave `authSecretRef` unset and put the full value in `http.headers.Authorization` yourself (for example `Bearer <jwt>` or `Splunk <token>`).
 
-The webhook rejects the conflict at admission time. (Bug 210 F-1.)
+The webhook rejects configurations that specify both.
 :::
 
 ### Ship a namespace's log stream to a syslog collector
@@ -174,32 +214,32 @@ spec:
 ```
 
 :::info Syslog wire format
-The output uses `encoding.codec = "json"` and writes the entire event as one JSON string per record. The operator does not construct RFC 5424 PRI headers or map fields to syslog facility / severity — the receiving server is expected to parse the JSON body. This matches the v4.3 `chart-alauda-log-agent` on-wire contract; the pt L / M rewrite that tried to emit RFC 5424 was reverted in beta.322 after two vector 0.55 codec bugs silently dropped every event.
+The output sends each record as a JSON string without an RFC 5424 header. Configure the receiving server to parse JSON.
 :::
 
-## Verify
+## Verify \{#verify}
 
-After you apply a `LogForward`, `log-storage-operator` builds a Vector Deployment for it in `cpaas-system`. Watch the resource until it reports `Ready=True`:
+On the storage cluster, replace `<name>` with the name of the `LogForward`. Watch the resource until the `Ready` column shows `True`, then press **Ctrl+C**.
 
 ```bash
-kubectl -n cpaas-system get logforward <name> -w
+ac -n cpaas-system get logforward <name> -w
 ```
 
-Read the conditions if it does not go Ready:
+If the resource does not become ready, check the reason and message in each condition.
 
 ```bash
-kubectl -n cpaas-system get logforward <name> \
+ac -n cpaas-system get logforward <name> \
   -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
 ```
 
-The `LogForward` status is deliberately minimal — `observedGeneration`, `Phase`, and readiness `conditions`. It does not report consumer group, topic, lag, partition, offset, replica detail, output name, endpoint, or Secret name. For runtime data-path issues, read the generated Vector Deployment's pod logs.
+The status reports `observedGeneration`, `phase`, and `conditions`. Even when the resource is ready, verify delivery at the destination. If records are missing, check the Pod logs for the Vector Deployment in `cpaas-system`.
 
 ## Limits and Notes
 
 - One `LogForward` produces exactly one Vector Deployment. Each replica joins the same Kafka consumer group.
-- The consumer group name is `logforward-<lf-name>`. The platform's `KafkaUser` must include a `logforward-` group **prefix** ACL rule; without it, vector silently fails with `GroupAuthorizationFailed` and the LF reports `Ready=True` while reading zero records. See [Installation](../install/index.mdx) Section 1.1.1 step 3 for the required ACL. (Bug 168d v2.)
+- The consumer group name is `logforward-<lf-name>`. The platform's `KafkaUser` must include a `logforward-` group **prefix** ACL rule; without it, vector silently fails with `GroupAuthorizationFailed` and the LF reports `Ready=True` while reading zero records. See [Installation](../install/index.mdx) Section 1.1.1 step 3 for the required ACL.
 - One `LogForward` has exactly one `output`. To fan out to multiple destinations, create one `LogForward` per destination.
-- Every `filter` of type `filter` must set at least one non-empty predicate (`equals`, `notEquals`, `contains`, or `matches`) per condition. An all-empty condition compiles to `false` and aborts every event silently — the webhook rejects it at admission. (Bug 173 pt1.)
+- Every `filter` of type `filter` must set at least one non-empty predicate (`equals`, `notEquals`, `contains`, or `matches`) per condition. An all-empty condition compiles to `false` and aborts every event silently — the webhook rejects it at admission.
 - Uninstalling **Alauda Container Platform Log Storage Management** stops the operator; any active `LogForward` Deployments are removed as part of the storage operator uninstall.
 - `LogForward` is not intended as a replacement for the platform's storage pipeline. Removing the storage operator removes log query on the console; `LogForward` alone does not restore that.
 
